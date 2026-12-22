@@ -94,6 +94,8 @@ class DesenhoAlocado:
     y: float                # coordenada local na prancha (cm)
     rotacionado: bool = False
     alerta_excede: bool = False
+    angulo: float = 0.0     # angulo de insercao em graus (preserva XREFs rotacionados)
+    clip_janela: str = ""   # janela de recorte opcional (linha 4 do Nivel 1)
 
 
 @dataclass
@@ -106,6 +108,22 @@ class PranchaMontada:
     aproveitamento_pct: float = 0.0
     nao_utilizar: bool = False
     texto_central: str = ""
+    tipo_tabela: int = 0            # 0=nenhuma, 1=$TAB, 2=$TAB2
+    existente: bool = False         # True quando carregada de um layout .DWG existente
+    nivel_texto_central: int = 221
+    altura_texto_central: float = 7.0
+    pos_texto_central: Optional[Tuple[float, float]] = None
+    textos_extras: List[dict] = field(default_factory=list)
+    col_grade: Optional[int] = None
+    lin_grade: Optional[int] = None
+
+    def __post_init__(self):
+        if self.tipo_tabela == 0 and self.incluir_tabela:
+            self.tipo_tabela = 1
+        elif self.tipo_tabela > 0:
+            self.incluir_tabela = True
+        else:
+            self.incluir_tabela = False
 
 
 def parse_nao_utilizar(texto: str) -> set:
@@ -149,14 +167,23 @@ def pranchas_para_dict(pranchas: List[PranchaMontada]) -> List[dict]:
     """Serializa lista de PranchaMontada (incluindo ajustes manuais) para JSON."""
     out = []
     for p in pranchas:
+        tipo_tab = int(p.tipo_tabela) if p.tipo_tabela else (1 if p.incluir_tabela else 0)
         out.append({
             "numero": int(p.numero),
             "formato": asdict(p.formato),
             "grupo": p.grupo,
-            "incluir_tabela": bool(p.incluir_tabela),
+            "incluir_tabela": bool(tipo_tab > 0),
+            "tipo_tabela": tipo_tab,
             "aproveitamento_pct": float(p.aproveitamento_pct),
             "nao_utilizar": bool(p.nao_utilizar),
             "texto_central": p.texto_central,
+            "existente": bool(p.existente),
+            "nivel_texto_central": int(p.nivel_texto_central),
+            "altura_texto_central": float(p.altura_texto_central),
+            "pos_texto_central": list(p.pos_texto_central) if p.pos_texto_central is not None else None,
+            "textos_extras": list(p.textos_extras) if p.textos_extras else [],
+            "col_grade": int(p.col_grade) if p.col_grade is not None else None,
+            "lin_grade": int(p.lin_grade) if p.lin_grade is not None else None,
             "desenhos": [
                 {
                     "desenho": asdict(a.desenho),
@@ -164,6 +191,8 @@ def pranchas_para_dict(pranchas: List[PranchaMontada]) -> List[dict]:
                     "y": float(a.y),
                     "rotacionado": bool(a.rotacionado),
                     "alerta_excede": bool(a.alerta_excede),
+                    "angulo": float(a.angulo),
+                    "clip_janela": str(a.clip_janela or ""),
                 }
                 for a in p.desenhos
             ],
@@ -183,19 +212,33 @@ def pranchas_de_dict(itens: List[dict]) -> List[PranchaMontada]:
                 y=float(a["y"]),
                 rotacionado=bool(a.get("rotacionado", False)),
                 alerta_excede=bool(a.get("alerta_excede", False)),
+                angulo=float(a.get("angulo", 0.0)),
+                clip_janela=str(a.get("clip_janela", "")),
             )
             for a in (it.get("desenhos") or [])
         ]
+        inc_tab = bool(it.get("incluir_tabela", False))
+        tipo_tab = int(it.get("tipo_tabela", 1 if inc_tab else 0))
+        pos_tc = it.get("pos_texto_central")
+        pos_tc_t = (float(pos_tc[0]), float(pos_tc[1])) if (isinstance(pos_tc, (list, tuple)) and len(pos_tc) >= 2) else None
         res.append(
             PranchaMontada(
                 numero=int(it["numero"]),
                 formato=fmt,
                 grupo=str(it.get("grupo", "")),
-                incluir_tabela=bool(it.get("incluir_tabela", False)),
+                incluir_tabela=bool(tipo_tab > 0),
+                tipo_tabela=tipo_tab,
                 desenhos=alocs,
                 aproveitamento_pct=float(it.get("aproveitamento_pct", 0.0)),
                 nao_utilizar=bool(it.get("nao_utilizar", False)),
                 texto_central=str(it.get("texto_central", "")),
+                existente=bool(it.get("existente", False)),
+                nivel_texto_central=int(it.get("nivel_texto_central", 221)),
+                altura_texto_central=float(it.get("altura_texto_central", 7.0)),
+                pos_texto_central=pos_tc_t,
+                textos_extras=list(it.get("textos_extras") or []),
+                col_grade=int(it["col_grade"]) if it.get("col_grade") is not None else None,
+                lin_grade=int(it["lin_grade"]) if it.get("lin_grade") is not None else None,
             )
         )
     return res
@@ -615,6 +658,215 @@ def escanear_edificio(
 
 
 # =============================================================================
+# 4B. Ordem Real dos Pavimentos (EDIFICIO.DAT) e Lances de Pilares
+# =============================================================================
+
+def _norm_rel_path(rel_path: str) -> str:
+    """Normaliza rel_path (ex: '..\\GERAIS\\FOR0001') para comparacao segura."""
+    s = str(rel_path or "").strip().replace("/", "\\").lower()
+    if s.endswith(".dwg"):
+        s = s[:-4]
+    while s.startswith(".\\"):
+        s = s[2:]
+    return s
+
+
+def _norm_compacto(txt: str) -> str:
+    """Remove acentos, espacos, hifens e underscores para matching flexivel de pavimentos."""
+    s = _norm_sem_acento(txt)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def ler_ordem_pavimentos_edificio(pasta_edificio: str) -> Dict[str, int]:
+    """
+    Le a ordem real dos pavimentos (de baixo para cima, por cota) diretamente do EDIFICIO.DAT
+    usando tabelas_formas.ler_dados_edificio.
+    Retorna dict {nome_normalizado: rank_inteiro (0, 1, 2, ...)}.
+    """
+    ordem: Dict[str, int] = {}
+    if not pasta_edificio or not os.path.isdir(pasta_edificio):
+        return ordem
+    try:
+        import tabelas_formas
+        dados = tabelas_formas.ler_dados_edificio(pasta_edificio_manual=pasta_edificio)
+        pavs = list((dados or {}).get("pavimentos") or [])
+        if not pavs:
+            return ordem
+        # Ordena por cota crescente preservando ordem original em empates
+        pavs_ord = sorted(
+            enumerate(pavs),
+            key=lambda iv: (float(iv[1].get("cota", 0.0)), iv[0]),
+        )
+        rank = 0
+        for _i, p in pavs_ord:
+            nb = _norm_sem_acento(p.get("nome_base") or "")
+            nm = _norm_sem_acento(p.get("nome") or "")
+            novo = False
+            if nb and nb not in ordem:
+                ordem[nb] = rank
+                novo = True
+            if nm and nm not in ordem:
+                ordem[nm] = ordem.get(nb, rank)
+                if not nb:
+                    novo = True
+            if novo:
+                rank += 1
+    except Exception:
+        pass
+    return ordem
+
+
+def _ordenar_chave_pav_nome(nome_pasta: str, ordem_pavs: Optional[Dict[str, int]]) -> int:
+    """Retorna o indice (0=mais baixo) de um nome de pavimento em ordem_pavs, ou 9999."""
+    if not ordem_pavs or not nome_pasta:
+        return 9999
+    n = _norm_sem_acento(nome_pasta)
+    if n in ordem_pavs:
+        return ordem_pavs[n]
+    nc = _norm_compacto(nome_pasta)
+    if not nc:
+        return 9999
+    # Match exato compacto (ex: 'subsolo01' -> 'subsolo 1')
+    nc_sem_zero = re.sub(r"(?<=[a-z])0+(?=\d)", "", nc)
+    for k, r in ordem_pavs.items():
+        kc = _norm_compacto(k)
+        kc_sem_zero = re.sub(r"(?<=[a-z])0+(?=\d)", "", kc)
+        if nc == kc or nc_sem_zero == kc_sem_zero:
+            return r
+    return 9999
+
+
+def extrair_rank_pavimento(des: DesenhoInfo, ordem_pavs: Optional[Dict[str, int]]) -> Tuple[int, str]:
+    """
+    Identifica o pavimento real (bottom-to-top) de um desenho a partir da sua pasta
+    ou, para desenhos finais salvos em GERAIS (FORMA DO SUBSOLO01, ARPA_HOR_TER, PUN-SUP-P1),
+    a partir dos tokens do proprio nome do desenho.
+    Retorna (rank_pavimento, rotulo_pavimento_exibicao).
+    """
+    if not ordem_pavs:
+        return (9999, des.pasta)
+
+    # 1) Match direto pela pasta do desenho (caso comum: Vigas, Formas na pasta do pav, Lajes)
+    r_pasta = _ordenar_chave_pav_nome(des.pasta, ordem_pavs)
+    if r_pasta < 9999:
+        return (r_pasta, des.pasta)
+
+    # 2) Se estiver em GERAIS, tenta inferir o pavimento pelo nome do arquivo
+    if _norm_sem_acento(des.pasta) == "gerais":
+        nm_norm = _norm_sem_acento(des.nome)
+        nm_comp = _norm_compacto(des.nome)
+        nm_comp_sz = re.sub(r"(?<=[a-z])0+(?=\d)", "", nm_comp)
+
+        # 2a) Busca o nome de pavimento mais especifico (mais longo) contido no nome
+        candidatos = sorted(ordem_pavs.items(), key=lambda kv: -len(kv[0]))
+        for k, r in candidatos:
+            kc = _norm_compacto(k)
+            kc_sz = re.sub(r"(?<=[a-z])0+(?=\d)", "", kc)
+            if len(kc) >= 4 and (kc in nm_comp or kc_sz in nm_comp_sz):
+                return (r, k.title())
+
+        # 2b) Abreviacoes classicas da G3 em GERAIS (ARPA_HOR_TER, PUN-SUP-P1, ARPA_PRIMTIPO, etc.)
+        tokens = [t for t in re.split(r"[^a-z0-9]+", nm_norm) if t]
+        tok_set = set(tokens)
+        regras_abrev = [
+            (("sub02", "sub2", "subsolo02", "subsolo2", "ss2", "ss02"), "subsolo 2"),
+            (("sub01", "sub1", "subsolo01", "subsolo1", "ss1", "ss01"), "subsolo 1"),
+            (("fund", "fundacao", "fundacoes"), "fundacao"),
+            (("cint", "cintamento"), "cintamento"),
+            (("ter", "terreo"), "terreo"),
+            (("sup", "superior", "pavsup"), "superior"),
+            (("primtipo", "1tipo", "tipo1", "tipo01"), "tipo 1"),
+            (("atico",), "atico"),
+            (("cob", "coberta", "cobertura"), "cobert"),
+            (("res", "reservatorio"), "reservatorio"),
+            (("tipo",), "tipo"),
+        ]
+        for aliases, alvo in regras_abrev:
+            if any(al in tok_set or al in nm_comp for al in aliases):
+                melhor_r = 9999
+                melhor_k = ""
+                for k, r in ordem_pavs.items():
+                    if alvo in k and r < melhor_r:
+                        melhor_r = r
+                        melhor_k = k
+                if melhor_r < 9999:
+                    return (melhor_r, melhor_k.title())
+
+    return (9999, des.pasta)
+
+
+def extrair_lance_pilar(des: DesenhoInfo) -> Optional[int]:
+    """
+    Extrai o numero do lance de um desenho de pilar do TQS.
+    Padrao TQS: 000101xx -> Lance 01, 000102xx -> Lance 02, 000113xx -> Lance 13, 000125xx -> Lance 25.
+    """
+    if des.categoria != "Pilares":
+        return None
+    nm = str(des.nome or "").strip()
+    if len(nm) >= 8 and nm[:6].isdigit():
+        lance = int(nm[4:6])
+        if 1 <= lance <= 99:
+            return lance
+    m = re.search(r"(?:lance[_\-\s]*|[_-]l)(\d{1,2})\b", _norm_sem_acento(nm))
+    if m:
+        v = int(m.group(1))
+        if 1 <= v <= 99:
+            return v
+    return None
+
+
+def rotulo_grupo_pilar(des: DesenhoInfo, separar_lance: bool = True) -> Tuple[str, int]:
+    """Retorna (rotulo_grupo, numero_lance_ou_999) para um desenho de pilar."""
+    if separar_lance and des.categoria == "Pilares":
+        lance = extrair_lance_pilar(des)
+        if lance is not None:
+            return (f"{des.pasta} - Lance {lance:02d}", lance)
+    return (f"{des.pasta} (Pilares)", 999)
+
+
+def calcular_posicoes_grade(
+    pranchas: List[PranchaMontada],
+    cols_grade: int,
+) -> Tuple[List[Tuple[int, int]], int]:
+    """
+    Calcula a posicao (col, row) de cada prancha na grade.
+    - Pranchas com col_grade/lin_grade definidos (ex: carregadas de um layout existente)
+      permanecem exatamente nas suas celulas originais.
+    - Pranchas novas ocupam sequencialmente as proximas celulas livres apos o ultimo slot ocupado.
+    Retorna (lista_de_(col, row)_por_indice, total_rows_necessario).
+    """
+    cols = max(1, int(cols_grade))
+    posicoes: List[Optional[Tuple[int, int]]] = [None] * len(pranchas)
+    ocupados = set()
+    max_slot_fixo = -1
+
+    for i, p in enumerate(pranchas):
+        if p.col_grade is not None and p.lin_grade is not None and p.col_grade >= 0 and p.lin_grade >= 0:
+            c, r = int(p.col_grade), int(p.lin_grade)
+            posicoes[i] = (c, r)
+            ocupados.add((c, r))
+            slot_f = r * cols + c
+            if slot_f > max_slot_fixo:
+                max_slot_fixo = slot_f
+
+    prox_slot = max_slot_fixo + 1
+    for i, p in enumerate(pranchas):
+        if posicoes[i] is not None:
+            continue
+        while True:
+            c = prox_slot % cols
+            r = prox_slot // cols
+            prox_slot += 1
+            if (c, r) not in ocupados:
+                posicoes[i] = (c, r)
+                ocupados.add((c, r))
+                break
+
+    max_row = max((r for (_c, r) in posicoes if posicoes), default=0)
+    return ([(c, r) for (c, r) in posicoes], max_row + 1)  # type: ignore[misc]
+
+
+# =============================================================================
 # 5. Motor de Empacotamento 2D (MaxRects respeitando Carimbo e Tabela)
 # =============================================================================
 
@@ -643,7 +895,7 @@ def _contido(a: _Rect, b: _Rect, eps: float = 1e-6) -> bool:
 
 
 class _EmpacotadorFolha:
-    """Empacotador MaxRects 2D para uma unica folha, com reservas de carimbo/tabela."""
+    """Empacotador MaxRects 2D para uma unica folha, com reservas de carimbo e tabela ($TAB/$TAB2)."""
 
     def __init__(
         self,
@@ -654,10 +906,13 @@ class _EmpacotadorFolha:
         tabela_h: float,
         incluir_tabela: bool = False,
         folga: float = 1.5,
+        tipo_tabela: Optional[int] = None,
     ):
         self.formato = formato
         self.folga = folga
-        self.incluir_tabela = incluir_tabela
+        self.tipo_tabela = int(tipo_tabela) if tipo_tabela is not None else (1 if incluir_tabela else 0)
+        self.incluir_tabela = bool(self.tipo_tabela > 0)
+        tab_w_efetiva = tabela_w * (2.0 if self.tipo_tabela == 2 else 1.0)
 
         ux0 = formato.margem_esq + folga
         uy0 = formato.margem_inf + folga
@@ -676,14 +931,14 @@ class _EmpacotadorFolha:
         )
         self._subtrair_obstaculo(car_rect)
 
-        # Recorta zona proibida da Tabela de Ferros (canto superior direito)
-        if incluir_tabela:
+        # Recorta zona proibida da Tabela de Ferros ($TAB ou $TAB2 no canto superior direito)
+        if self.incluir_tabela:
             tab_x1 = formato.largura - formato.margem_dir - 0.5
             tab_y1 = formato.altura - formato.margem_sup - 0.5
             tab_rect = _Rect(
-                tab_x1 - tabela_w - folga,
+                tab_x1 - tab_w_efetiva - folga,
                 tab_y1 - tabela_h - folga,
-                tabela_w + folga + 5.0,
+                tab_w_efetiva + folga + 5.0,
                 tabela_h + folga + 5.0,
             )
             self._subtrair_obstaculo(tab_rect)
@@ -691,7 +946,7 @@ class _EmpacotadorFolha:
         self.area_liquida = (
             self.area_util.w * self.area_util.h
             - carimbo_w * carimbo_h
-            - (tabela_w * tabela_h if incluir_tabela else 0.0)
+            - (tab_w_efetiva * tabela_h if self.incluir_tabela else 0.0)
         )
         if self.area_liquida <= 1.0:
             self.area_liquida = self.area_util.w * self.area_util.h
@@ -774,7 +1029,7 @@ class _EmpacotadorSequencialFolha:
     """
     Empacotador sequencial em fileiras (esquerda -> direita, topo -> base)
     para manter ordem numerica estrita (V1, V2, V3... / P1, P2, P3...),
-    respeitando margens internas, carimbo e tabela de ferros ($TAB).
+    respeitando margens internas, carimbo e tabela de ferros ($TAB ou $TAB2).
     """
 
     def __init__(
@@ -786,10 +1041,13 @@ class _EmpacotadorSequencialFolha:
         tabela_h: float,
         incluir_tabela: bool = False,
         folga: float = 1.5,
+        tipo_tabela: Optional[int] = None,
     ):
         self.formato = formato
         self.folga = folga
-        self.incluir_tabela = incluir_tabela
+        self.tipo_tabela = int(tipo_tabela) if tipo_tabela is not None else (1 if incluir_tabela else 0)
+        self.incluir_tabela = bool(self.tipo_tabela > 0)
+        tab_w_efetiva = tabela_w * (2.0 if self.tipo_tabela == 2 else 1.0)
         self.alocados: List[DesenhoAlocado] = []
 
         self.x_min = formato.margem_esq + folga
@@ -803,7 +1061,7 @@ class _EmpacotadorSequencialFolha:
 
         tab_x1 = formato.largura - formato.margem_dir - 0.5
         tab_y1 = formato.altura - formato.margem_sup - 0.5
-        self.tab_x_min = tab_x1 - tabela_w - folga
+        self.tab_x_min = tab_x1 - tab_w_efetiva - folga
         self.tab_y_min = tab_y1 - tabela_h - folga
 
         # Cursor da fileira atual (inicia no topo esquerdo)
@@ -814,7 +1072,7 @@ class _EmpacotadorSequencialFolha:
         self.area_liquida = (
             max(1.0, self.x_max_total - self.x_min) * max(1.0, self.y_topo - self.y_base)
             - carimbo_w * carimbo_h
-            - (tabela_w * tabela_h if incluir_tabela else 0.0)
+            - (tab_w_efetiva * tabela_h if self.incluir_tabela else 0.0)
         )
         if self.area_liquida <= 1.0:
             self.area_liquida = max(1.0, formato.largura * formato.altura)
@@ -916,20 +1174,23 @@ def reempacotar_uma_prancha(
     incluir_tabela: bool = False,
     folga: float = 2.0,
     ordenacao: str = "sequencial",
+    tipo_tabela: Optional[int] = None,
 ) -> Tuple[List[DesenhoAlocado], float, bool]:
     """
     Tenta empacotar uma lista de desenhos dentro de uma unica folha do formato informado.
     Retorna (alocados, aproveitamento_pct, todos_couberam).
     """
     cls_folha = _EmpacotadorSequencialFolha if ordenacao != "otimizar" else _EmpacotadorFolha
+    t_tab = int(tipo_tabela) if tipo_tabela is not None else (1 if incluir_tabela else 0)
     folha = cls_folha(
         formato=formato,
         carimbo_w=cfg.carimbo_w,
         carimbo_h=cfg.carimbo_h,
         tabela_w=cfg.tabela_w,
         tabela_h=cfg.tabela_h,
-        incluir_tabela=incluir_tabela,
+        incluir_tabela=(t_tab > 0),
         folga=folga,
+        tipo_tabela=t_tab,
     )
     todos_ok = True
     for des in desenhos_itens:
@@ -946,18 +1207,29 @@ def empacotar_pranchas(
     cfg: ConfigPlantasDat,
     nome_formato: str = "A0",
     folga: float = 2.0,
-    agrupar_por: str = "pasta",     # "pasta", "categoria", "nenhum"
+    agrupar_por: str = "caderno_g3",  # "caderno_g3", "pasta", "categoria", "nenhum"
     tabela_em_armacao: bool = True,
     largura_custom: Optional[float] = None,
     altura_custom: Optional[float] = None,
     nao_utilizar: Optional[set] = None,
-    ordenacao: str = "sequencial",  # "sequencial" (01->02->03) | "otimizar" (maiores primeiro)
+    ordenacao: str = "sequencial",    # "sequencial" (01->02->03) | "otimizar" (maiores primeiro)
+    ordem_pavs: Optional[Dict[str, int]] = None,
+    separar_pilares_lance: bool = True,
+    pranchas_base: Optional[List[PranchaMontada]] = None,
 ) -> List[PranchaMontada]:
     """
-    Distribui desenhos em pranchas respeitando ordem numerica, agrupamento, carimbo,
-    tabela, NAO UTILIZAR e modo 'AUTO' (menor folha do PLANTAS.DAT que comporte cada prancha).
+    Distribui desenhos em pranchas respeitando:
+      - Ordem real dos pavimentos de baixo para cima (EDIFICIO.DAT).
+      - Separacao automatica dos pilares por lance (000101xx -> Lance 01, 000113xx -> Lance 13...).
+      - Modo 'caderno_g3' (padrao G3): Locacao -> Formas -> Fundacoes -> Pilares por lance
+        -> por Pavimento (Vigas -> Lajes -> Puncao) -> Escadas -> Detalhes Gerais -> Outros.
+      - Modo incremental (pranchas_base): preserva todas as pranchas existentes e adiciona
+        os novos desenhos a partir da proxima prancha disponivel.
     """
-    if not desenhos:
+    base_copia: List[PranchaMontada] = (
+        pranchas_de_dict(pranchas_para_dict(pranchas_base)) if pranchas_base else []
+    )
+    if not desenhos and not base_copia:
         return []
 
     fmt_padrao = resolver_formato_prancha(
@@ -965,25 +1237,77 @@ def empacotar_pranchas(
     )
     slots_bloqueados = set(nao_utilizar or set())
 
-    grupos: Dict[str, List[DesenhoInfo]] = {}
-    for d in desenhos:
-        if agrupar_por == "pasta":
-            chave = f"{d.pasta} ({d.categoria})"
-        elif agrupar_por == "categoria":
-            chave = d.categoria
-        else:
-            chave = "Geral"
-        grupos.setdefault(chave, []).append(d)
-
     ordem_cat = {
         "Locacao": 1, "Formas": 2, "Fundacoes": 3, "Pilares": 4,
         "Vigas": 5, "Lajes": 6, "Puncao": 7, "Escadas": 8,
         "Detalhes Gerais": 9, "Outros": 10,
     }
-    chaves_ord = sorted(
-        grupos.keys(),
-        key=lambda k: (min(ordem_cat.get(d.categoria, 9) for d in grupos[k]), _chave_ordem_natural(k)),
-    )
+    sub_ord_arm_pav = {"Vigas": 1, "Lajes": 2, "Puncao": 3}
+
+    grupos: Dict[str, List[DesenhoInfo]] = {}
+    meta_grupo: Dict[str, tuple] = {}
+
+    # Unifica rotulo canonico por rank de pavimento (evita duplicar 'Terreo' vs 'Térreo'
+    # ou 'Pav Superior' vs 'Pav superior' quando ha desenhos tanto na pasta do pav quanto em GERAIS)
+    canon_pav: Dict[int, str] = {}
+    for d in desenhos:
+        if _norm_sem_acento(d.pasta) != "gerais":
+            r_p, p_lbl = extrair_rank_pavimento(d, ordem_pavs)
+            if r_p < 9999 and r_p not in canon_pav:
+                canon_pav[r_p] = p_lbl
+
+    for d in desenhos:
+        r_pav, pav_lbl = extrair_rank_pavimento(d, ordem_pavs)
+        if r_pav < 9999 and r_pav in canon_pav:
+            pav_lbl = canon_pav[r_pav]
+        if agrupar_por == "caderno_g3":
+            if d.categoria == "Locacao":
+                chave = "Locacao e Cargas"
+                sort_k = (10, 0, 0, _chave_ordem_natural(chave))
+            elif d.categoria == "Formas":
+                chave = f"{pav_lbl} (Formas)"
+                sort_k = (20, r_pav, 0, _chave_ordem_natural(pav_lbl))
+            elif d.categoria == "Fundacoes":
+                chave = f"{pav_lbl} (Fundacoes)"
+                sort_k = (30, r_pav, 0, _chave_ordem_natural(pav_lbl))
+            elif d.categoria == "Pilares":
+                chave, lance_n = rotulo_grupo_pilar(d, separar_lance=separar_pilares_lance)
+                sort_k = (40, lance_n, 0, _chave_ordem_natural(chave))
+            elif d.categoria in sub_ord_arm_pav:
+                chave = f"{pav_lbl} ({d.categoria})"
+                sort_k = (50, r_pav, sub_ord_arm_pav[d.categoria], _chave_ordem_natural(pav_lbl))
+            elif d.categoria == "Escadas":
+                chave = f"{pav_lbl} (Escadas)"
+                sort_k = (60, r_pav, 0, _chave_ordem_natural(chave))
+            elif d.categoria == "Detalhes Gerais":
+                chave = "Detalhes Gerais"
+                sort_k = (70, 0, 0, _chave_ordem_natural(chave))
+            else:
+                chave = f"{pav_lbl} ({d.categoria})"
+                sort_k = (80, r_pav, 0, _chave_ordem_natural(chave))
+        elif agrupar_por == "pasta":
+            if d.categoria == "Pilares" and separar_pilares_lance:
+                chave, lance_n = rotulo_grupo_pilar(d, separar_lance=True)
+                sort_k = (ordem_cat.get(d.categoria, 9), lance_n, 0, _chave_ordem_natural(chave))
+            else:
+                chave = f"{d.pasta} ({d.categoria})"
+                sort_k = (ordem_cat.get(d.categoria, 9), r_pav, 0, _chave_ordem_natural(chave))
+        elif agrupar_por == "categoria":
+            if d.categoria == "Pilares" and separar_pilares_lance:
+                chave, lance_n = rotulo_grupo_pilar(d, separar_lance=True)
+                sort_k = (ordem_cat.get(d.categoria, 9), lance_n, 0, _chave_ordem_natural(chave))
+            else:
+                chave = d.categoria
+                sort_k = (ordem_cat.get(d.categoria, 9), 0, 0, _chave_ordem_natural(chave))
+        else:
+            chave = "Geral"
+            sort_k = (0, 0, 0, _chave_ordem_natural(chave))
+
+        grupos.setdefault(chave, []).append(d)
+        if chave not in meta_grupo or sort_k < meta_grupo[chave]:
+            meta_grupo[chave] = sort_k
+
+    chaves_ord = sorted(grupos.keys(), key=lambda k: meta_grupo[k])
 
     usar_sequencial = (ordenacao != "otimizar")
     cls_folha = _EmpacotadorSequencialFolha if usar_sequencial else _EmpacotadorFolha
@@ -992,10 +1316,18 @@ def empacotar_pranchas(
     for chave in chaves_ord:
         itens = grupos[chave]
         if usar_sequencial:
-            itens_ord = sorted(itens, key=lambda d: (_chave_ordem_natural(d.pasta), _chave_ordem_natural(d.nome)))
+            itens_ord = sorted(
+                itens,
+                key=lambda d: (
+                    extrair_rank_pavimento(d, ordem_pavs)[0],
+                    _chave_ordem_natural(d.pasta),
+                    _chave_ordem_natural(d.nome),
+                ),
+            )
         else:
             itens_ord = sorted(itens, key=lambda d: (d.w_papel * d.h_papel, d.h_papel), reverse=True)
         precisa_tab = tabela_em_armacao and any(d.tem_armacao for d in itens_ord)
+        t_tab = 1 if precisa_tab else 0
 
         folhas_grupo = []
         for des in itens_ord:
@@ -1018,6 +1350,7 @@ def empacotar_pranchas(
                     tabela_h=cfg.tabela_h,
                     incluir_tabela=precisa_tab,
                     folga=folga,
+                    tipo_tabela=t_tab,
                 )
                 if not nova.tentar_inserir(des):
                     px = max(fmt_padrao.margem_esq + 1.0, (fmt_padrao.largura - des.w_papel) * 0.5)
@@ -1032,24 +1365,30 @@ def empacotar_pranchas(
                     formato=folha.formato,
                     grupo=chave,
                     incluir_tabela=folha.incluir_tabela,
+                    tipo_tabela=folha.tipo_tabela,
                     desenhos=folha.alocados,
                     aproveitamento_pct=folha.aproveitamento(),
                 )
             )
 
     # Intercala pranchas marcadas como "NAO UTILIZAR" mantendo numeracao continua PL1, PL2, ...
-    pranchas_out: List[PranchaMontada] = []
+    # Em modo incremental, preserva base_copia e inicia novas pranchas apos o maior numero existente.
+    pranchas_out: List[PranchaMontada] = list(base_copia)
+    num_base_max = max((p.numero for p in base_copia), default=0)
+    slots_bloq_novos = {s for s in slots_bloqueados if s > num_base_max}
+
     idx_c = 0
-    max_bloq = max(slots_bloqueados) if slots_bloqueados else 0
-    slot = 1
+    max_bloq = max(slots_bloq_novos) if slots_bloq_novos else 0
+    slot = num_base_max + 1
     while idx_c < len(pranchas_conteudo) or slot <= max_bloq:
-        if slot in slots_bloqueados:
+        if slot in slots_bloq_novos:
             pranchas_out.append(
                 PranchaMontada(
                     numero=slot,
                     formato=fmt_padrao,
                     grupo="NAO UTILIZAR",
                     incluir_tabela=False,
+                    tipo_tabela=0,
                     desenhos=[],
                     aproveitamento_pct=0.0,
                     nao_utilizar=True,
@@ -1068,6 +1407,7 @@ def empacotar_pranchas(
                     formato=fmt_padrao,
                     grupo="Vazia",
                     incluir_tabela=False,
+                    tipo_tabela=0,
                     desenhos=[],
                     aproveitamento_pct=0.0,
                 )
@@ -1135,7 +1475,24 @@ def _definir_bloco_tabela(dwg, tab_w: float, tab_h: float):
     return bname
 
 
-def _definir_bloco_xref(dwg, idx: int, des: DesenhoInfo) -> str:
+def _definir_bloco_tabela2(dwg, tab_w: float, tab_h: float):
+    """Bloco nativo de tabela dupla de ferros ($TAB2, 2x largura de $TAB)."""
+    bname = "$TAB2"
+    if dwg.blockstable.IsDefined(bname):
+        return bname
+
+    w2 = tab_w * 2.0
+    dwg.draw.BlockOpen(bname, 0.0, 0.0)
+    dwg.draw.level = 0
+    dwg.draw.color = 7
+    dwg.draw.style = 0
+    _desenhar_retangulo_poly(dwg, -w2, -tab_h, 0.0, 0.0)
+    dwg.draw.Text(-w2 + 1.0, -tab_h + 1.0, 1.0, 0.0, "TABELA-2")
+    dwg.draw.BlockClose()
+    return bname
+
+
+def _definir_bloco_xref(dwg, idx: int, des: DesenhoInfo, clip_janela: str = "") -> str:
     """Cria bloco $XREFnnnn identico ao padrao nativo do EAGEDP."""
     bname = f"$XREF{idx:04d}"
     dwg.draw.BlockOpen(bname, 0.0, 0.0)
@@ -1153,7 +1510,7 @@ def _definir_bloco_xref(dwg, idx: int, des: DesenhoInfo) -> str:
         f"{des.xmin:20.2f}"
         f"{des.ymin:20.2f}"
     )
-    linha_jan = f"{0.0:20.2f}{0.0:20.2f}{0.0:20.2f}{0.0:20.2f}"
+    linha_jan = clip_janela if clip_janela else f"{0.0:20.2f}{0.0:20.2f}{0.0:20.2f}{0.0:20.2f}"
 
     dwg.draw.Text(0.0, 7.5, 0.6, 0.0, "TQSWA0")
     dwg.draw.Text(0.0, 1.5, 0.6, 0.0, linha_num)
@@ -1189,10 +1546,12 @@ def gerar_layout_dwg(
 ) -> str:
     """
     Gera o arquivo Layout .DWG (EAGEDP) no padrao de grade fixa da G3 Engenharia:
-      - Grade padrao 10x10 celulas de 160 x 100 cm (expande automaticamente se
-        a folha personalizada ultrapassar 155 x 85 cm ou houver mais de 100 pranchas).
-      - Pranchas marcadas como NAO UTILIZAR recebem moldura + PLn + texto centralizado
-        'NAO UTILIZAR' no nivel 221 (altura 7.0 cm), identico ao padrao manual da G3.
+      - Grade padrao 10x10 celulas de 160 x 100 cm (ou preserva a celula do layout base,
+        ex: 170 x 100 cm; expande automaticamente se a folha personalizada ou o numero
+        de pranchas exigir mais espaco).
+      - Suporta tabela simples ($TAB) e tabela dupla ($TAB2).
+      - Pranchas marcadas como NAO UTILIZAR (ou reservas existentes como FORMA TIPO 1)
+        recebem moldura + PLn + texto no nivel 221 (ou nivel original preservado).
     """
     if not pranchas:
         raise ValueError("Nenhuma prancha para gerar.")
@@ -1213,19 +1572,37 @@ def gerar_layout_dwg(
     dwg.levelstable.TurnOn(221, 1)
     dwg.levelstable.SetColor(221, 7)
 
+    # Garante que quaisquer niveis de textos preservados de layouts existentes estejam ligados
+    niveis_txt = {221}
+    for p in pranchas:
+        if p.texto_central:
+            niveis_txt.add(int(p.nivel_texto_central or 221))
+        for te in (p.textos_extras or []):
+            niveis_txt.add(int(te.get("level", 221)))
+    for lv in niveis_txt:
+        if lv not in (0, 1):
+            dwg.levelstable.TurnOn(lv, 1)
+            dwg.levelstable.SetColor(lv, 7)
+
     max_w = max(p.formato.largura for p in pranchas)
     max_h = max(p.formato.altura for p in pranchas)
     cell_w = max(cell_w_min, max_w + 5.0)
     cell_h = max(cell_h_min, max_h + 15.0)
 
     cols = max(1, int(cols_grade))
-    rows_nec = int(math.ceil(len(pranchas) / float(cols)))
+    posicoes_grade, rows_nec = calcular_posicoes_grade(pranchas, cols)
+    max_col_usada = max((c for (c, _r) in posicoes_grade), default=0)
+    cols = max(cols, max_col_usada + 1)
     rows = max(max(1, int(linhas_grade)), rows_nec)
 
     for p in pranchas:
         _definir_bloco_formato(dwg, p.formato, cfg.carimbo_w, cfg.carimbo_h)
-        if p.incluir_tabela and not p.nao_utilizar:
-            _definir_bloco_tabela(dwg, cfg.tabela_w, cfg.tabela_h)
+        if not p.nao_utilizar:
+            t_tab = p.tipo_tabela if p.tipo_tabela else (1 if p.incluir_tabela else 0)
+            if t_tab == 2:
+                _definir_bloco_tabela2(dwg, cfg.tabela_w, cfg.tabela_h)
+            elif t_tab == 1:
+                _definir_bloco_tabela(dwg, cfg.tabela_w, cfg.tabela_h)
 
     xref_map: Dict[Tuple[int, int], str] = {}
     xref_seq = 1
@@ -1233,11 +1610,11 @@ def gerar_layout_dwg(
         if p.nao_utilizar:
             continue
         for di, aloc in enumerate(p.desenhos):
-            bname = _definir_bloco_xref(dwg, xref_seq, aloc.desenho)
+            bname = _definir_bloco_xref(dwg, xref_seq, aloc.desenho, clip_janela=aloc.clip_janela)
             xref_map[(pi, di)] = bname
             xref_seq += 1
 
-    # Grade completa (cols x rows celulas de 160x100 cm, nivel 0, cor 7)
+    # Grade completa (cols x rows celulas, nivel 0, cor 7)
     dwg.draw.level = 0
     dwg.draw.color = 7
     dwg.draw.style = 0
@@ -1255,8 +1632,7 @@ def gerar_layout_dwg(
         dwg.draw.Line(x_max_g, yg, x_min_g, yg)
 
     for pi, p in enumerate(pranchas):
-        c = pi % cols
-        r = pi // cols
+        c, r = posicoes_grade[pi]
         ox = c * cell_w
         oy = -r * cell_h
 
@@ -1272,29 +1648,55 @@ def gerar_layout_dwg(
 
         if p.nao_utilizar or p.texto_central:
             txt_c = _safe_latin1(p.texto_central or "N\u00c3O UTILIZAR")
-            h_nu = min(7.0, fmt.largura * 0.06, fmt.altura * 0.12)
-            larg_est = len(txt_c) * h_nu * 0.85
-            if larg_est > (fmt.largura - fmt.margem_esq - fmt.margem_dir - 4.0):
-                h_nu = (fmt.largura - fmt.margem_esq - fmt.margem_dir - 4.0) / max(1.0, len(txt_c) * 0.85)
+            lv_c = int(p.nivel_texto_central or 221)
+            if p.pos_texto_central is not None:
+                tx_c = ox + float(p.pos_texto_central[0])
+                ty_c = oy + float(p.pos_texto_central[1])
+                h_nu = max(0.5, float(p.altura_texto_central or 5.0))
+            else:
+                h_base = float(p.altura_texto_central or 7.0)
+                h_nu = min(h_base, fmt.largura * 0.06, fmt.altura * 0.12)
                 larg_est = len(txt_c) * h_nu * 0.85
-            tx_c = ox + max(fmt.margem_esq + 2.0, (fmt.largura - larg_est) * 0.5)
-            ty_c = oy + (fmt.altura - h_nu) * 0.5
-            dwg.draw.level = 221
+                if larg_est > (fmt.largura - fmt.margem_esq - fmt.margem_dir - 4.0):
+                    h_nu = (fmt.largura - fmt.margem_esq - fmt.margem_dir - 4.0) / max(1.0, len(txt_c) * 0.85)
+                    larg_est = len(txt_c) * h_nu * 0.85
+                tx_c = ox + max(fmt.margem_esq + 2.0, (fmt.largura - larg_est) * 0.5)
+                ty_c = oy + (fmt.altura - h_nu) * 0.5
+            dwg.draw.level = lv_c
             dwg.draw.color = 7
             dwg.draw.style = 0
             dwg.draw.Text(tx_c, ty_c, h_nu, 0.0, txt_c)
             dwg.draw.level = 0
+
+        for te in (p.textos_extras or []):
+            t_str = _safe_latin1(te.get("texto", ""))
+            if not t_str:
+                continue
+            dwg.draw.level = int(te.get("level", 221))
+            dwg.draw.color = 7
+            dwg.draw.style = 0
+            dwg.draw.Text(
+                ox + float(te.get("x", 10.0)),
+                oy + float(te.get("y", 10.0)),
+                max(0.5, float(te.get("h", 5.0))),
+                0.0,
+                t_str,
+            )
+            dwg.draw.level = 0
+
+        if p.nao_utilizar:
             continue
 
-        if p.incluir_tabela:
+        t_tab = p.tipo_tabela if p.tipo_tabela else (1 if p.incluir_tabela else 0)
+        if t_tab in (1, 2):
             tx = ox + fmt.largura - fmt.margem_dir - 0.5
             ty = oy + fmt.altura - fmt.margem_sup - 0.5
-            dwg.draw.BlockInsert("$TAB", tx, ty, 1.0, 1.0, 0.0)
+            dwg.draw.BlockInsert("$TAB2" if t_tab == 2 else "$TAB", tx, ty, 1.0, 1.0, 0.0)
 
         for di, aloc in enumerate(p.desenhos):
             bname_xref = xref_map[(pi, di)]
             sc_inv = 1.0 / aloc.desenho.scale
-            dwg.draw.BlockInsert(bname_xref, ox + aloc.x, oy + aloc.y, sc_inv, sc_inv, 0.0)
+            dwg.draw.BlockInsert(bname_xref, ox + aloc.x, oy + aloc.y, sc_inv, sc_inv, float(aloc.angulo))
 
     ret = dwg.file.SaveAs(sem_ext)
     dwg.file.Close()
@@ -1302,6 +1704,455 @@ def gerar_layout_dwg(
     if (ret not in (None, 0)) or not os.path.isfile(arq_dwg):
         raise RuntimeError(f"Erro ao salvar layout DWG (codigo {ret}): {arq_dwg}")
     return arq_dwg
+
+
+def _agrupar_coords_grade(vals: List[float], tol: float = 1.0) -> List[float]:
+    """Agrupa coordenadas quase identicas de linhas de grade e retorna lista ordenada."""
+    if not vals:
+        return []
+    ord_v = sorted(vals)
+    out = [ord_v[0]]
+    for v in ord_v[1:]:
+        if abs(v - out[-1]) > tol:
+            out.append(v)
+    return out
+
+
+def _parse_xref_metadata(
+    txts_lv1: List[str],
+    pasta_edificio: str,
+    x_scale: float,
+) -> Optional[Tuple[DesenhoInfo, str]]:
+    """Extrai (DesenhoInfo, clip_janela) das 6 linhas de metadados no Nivel 1 de um bloco $XREF."""
+    if not txts_lv1:
+        return None
+
+    scale = (1.0 / x_scale) if (x_scale and abs(x_scale) > 1e-9) else 50.0
+    sys_id, sub_id = 2, 2
+    w_dwg, h_dwg, xmin, ymin = 1000.0, 1000.0, 0.0, 0.0
+    rel_path = ""
+    clip_janela = ""
+    descricao = ""
+    pasta = "GERAIS"
+
+    idx_num = -1
+    for i, s in enumerate(txts_lv1):
+        partes = s.strip().split()
+        if len(partes) == 7:
+            try:
+                scale = float(partes[0])
+                sys_id = int(float(partes[1]))
+                sub_id = int(float(partes[2]))
+                w_dwg = float(partes[3])
+                h_dwg = float(partes[4])
+                xmin = float(partes[5])
+                ymin = float(partes[6])
+                idx_num = i
+                break
+            except ValueError:
+                pass
+
+    # Mapeamento posicional padrao do EAGEDP (TQSWA0, linha_num, rel_path, linha_jan, descricao, pasta)
+    if idx_num >= 0:
+        if idx_num + 1 < len(txts_lv1):
+            rel_path = txts_lv1[idx_num + 1].strip()
+        if idx_num + 2 < len(txts_lv1):
+            cand_jan = txts_lv1[idx_num + 2]
+            if len(cand_jan.strip().split()) == 4:
+                clip_janela = cand_jan
+        if idx_num + 3 < len(txts_lv1):
+            descricao = txts_lv1[idx_num + 3].strip()
+        if idx_num + 4 < len(txts_lv1):
+            pasta = txts_lv1[idx_num + 4].strip() or pasta
+    else:
+        for s in txts_lv1:
+            st = s.strip()
+            if "\\" in st or "/" in st:
+                rel_path = st
+                break
+
+    if not rel_path:
+        return None
+
+    if scale <= 0.0:
+        scale = 1.0
+    if w_dwg <= 1e-3 or h_dwg <= 1e-3:
+        return None
+
+    # Resolve caminho absoluto no edificio a partir de rel_path (ex: ..\GERAIS\FOR0001)
+    rel_clean = rel_path.replace("/", "\\")
+    if rel_clean.startswith("..\\"):
+        caminho_abs = os.path.normpath(os.path.join(pasta_edificio, rel_clean[3:]))
+    elif os.path.isabs(rel_clean):
+        caminho_abs = os.path.normpath(rel_clean)
+    else:
+        caminho_abs = os.path.normpath(os.path.join(pasta_edificio, "GERAIS", rel_clean))
+    if caminho_abs.lower().endswith(".dwg"):
+        caminho_abs = caminho_abs[:-4]
+
+    nome = os.path.basename(caminho_abs)
+    if not pasta or pasta == "GERAIS":
+        partes_r = [p for p in rel_clean.lstrip(".\\").split("\\") if p]
+        if len(partes_r) >= 2:
+            pasta = partes_r[0]
+
+    cat, tipo_txt, tem_arm = _classificar_desenho(pasta, nome, sys_id, sub_id)
+    if not descricao:
+        descricao = f"{nome} / {tipo_txt} - {pasta}"
+
+    des = DesenhoInfo(
+        caminho_abs=caminho_abs,
+        rel_path=rel_path,
+        pasta=pasta,
+        nome=nome,
+        descricao=descricao,
+        categoria=cat,
+        scale=scale,
+        sys_id=sys_id,
+        sub_id=sub_id,
+        xmin=xmin,
+        ymin=ymin,
+        w_dwg=w_dwg,
+        h_dwg=h_dwg,
+        w_papel=w_dwg / scale,
+        h_papel=h_dwg / scale,
+        tem_armacao=tem_arm,
+    )
+    return (des, clip_janela)
+
+
+def ler_layout_dwg_existente(
+    caminho_dwg: str,
+    cfg: ConfigPlantasDat,
+    pasta_edificio: str,
+) -> dict:
+    """
+    Le um Layout de Plantas (.DWG do Editor de Plantas / EAGEDP) em modo SOMENTE LEITURA
+    para o fluxo incremental ('Continuar Layout').
+    Preserva integralmente:
+      - Dimensoes reais da grade (cols, linhas, cell_w, cell_h — ex: 160x100 ou 170x100).
+      - Todas as pranchas existentes (formatos $A0/$A0L/$A1/$A1L/personalizados) e suas celulas.
+      - Numeracao PLn, tabelas simples ($TAB) e duplas ($TAB2).
+      - Todos os blocos $XREFnnnn com posicao, escala, angulo e janela de recorte.
+      - Todos os textos livres / de reserva (ex: NAO UTILIZAR, FORMA TIPO 1, ESCADA...).
+    """
+    if TQSDwg is None:
+        raise RuntimeError("Modulo TQS.TQSDwg nao disponivel.")
+
+    caminho_real = caminho_dwg if caminho_dwg.lower().endswith(".dwg") else (caminho_dwg + ".DWG")
+    if not _eh_dwg_tqs_valido(caminho_real):
+        raise ValueError(f"Arquivo DWG TQS invalido ou nao encontrado: {caminho_real}")
+
+    sem_ext = caminho_real[:-4]
+    nome_layout = os.path.basename(sem_ext)
+
+    dwg = TQSDwg.Dwg()
+    aberto = False
+    try:
+        ret = dwg.file.Open(sem_ext)
+        if ret != 0:
+            raise RuntimeError(f"Nao foi possivel abrir o arquivo DWG (codigo {ret}).")
+        aberto = True
+
+        sys_id = int(dwg.settings.systemId)
+        sub_id = int(dwg.settings.subSystemId)
+        if not (sys_id == TQSDwg.IEDOUT and sub_id == 4):
+            raise ValueError(
+                f"O arquivo '{nome_layout}.DWG' nao e um Layout de Plantas do TQS "
+                f"(esperado IEDOUT/sub 4, encontrado {sys_id}/{sub_id})."
+            )
+
+        # Liga o Nivel 1 apenas em memoria para ler os metadados de $XREF (nunca salva o arquivo original!)
+        dwg.levelstable.TurnOn(1, 1)
+        dwg.iterator.Begin()
+
+        depth = 0
+        vlines: List[float] = []
+        hlines: List[float] = []
+        top_txts: List[Tuple[int, float, float, float, str]] = []
+        tab_inserts: List[Tuple[int, float, float]] = []
+        fmt_inserts: List[dict] = []
+        xref_inserts: List[dict] = []
+
+        cur_xref: Optional[dict] = None
+        cur_fmt: Optional[dict] = None
+
+        while True:
+            t = dwg.iterator.Next()
+            if t == TQSDwg.DWGTYPE_EOF:
+                break
+
+            if t == TQSDwg.DWGTYPE_BLOCK:
+                depth += 1
+                if depth == 1:
+                    bn = str(dwg.iterator.blockName or "")
+                    up = bn.upper()
+                    ix = float(dwg.iterator.x1)
+                    iy = float(dwg.iterator.y1)
+                    if up == "$TAB":
+                        tab_inserts.append((1, ix, iy))
+                    elif up == "$TAB2":
+                        tab_inserts.append((2, ix, iy))
+                    elif up.startswith("$XREF"):
+                        cur_xref = {
+                            "bn": bn,
+                            "x": ix,
+                            "y": iy,
+                            "sc": float(dwg.iterator.xScale or 1.0),
+                            "ang": float(dwg.iterator.insertAngle or 0.0),
+                            "txts": [],
+                        }
+                    elif up.startswith("$"):
+                        cur_fmt = {
+                            "bn": bn,
+                            "nome": bn[1:],
+                            "x": ix,
+                            "y": iy,
+                            "max_x": ix,
+                            "max_y": iy,
+                        }
+            elif t == TQSDwg.DWGTYPE_BLOCKEND:
+                if depth == 1:
+                    if cur_xref is not None:
+                        xref_inserts.append(cur_xref)
+                        cur_xref = None
+                    if cur_fmt is not None:
+                        fmt_inserts.append(cur_fmt)
+                        cur_fmt = None
+                depth = max(0, depth - 1)
+            elif t == TQSDwg.DWGTYPE_LINE and depth == 0:
+                x1, y1 = float(dwg.iterator.x1), float(dwg.iterator.y1)
+                x2, y2 = float(dwg.iterator.x2), float(dwg.iterator.y2)
+                if abs(x1 - x2) < 0.2 and abs(y1 - y2) > 40.0:
+                    vlines.append(x1)
+                elif abs(y1 - y2) < 0.2 and abs(x1 - x2) > 40.0:
+                    hlines.append(y1)
+            elif t == TQSDwg.DWGTYPE_POLYLINE and depth == 1 and cur_fmt is not None:
+                n_pts = int(getattr(dwg.iterator, "xySize", 0) or 0)
+                for k in range(n_pts):
+                    try:
+                        px, py = dwg.iterator.GetPolylinePt(k)
+                        if px > cur_fmt["max_x"]:
+                            cur_fmt["max_x"] = float(px)
+                        if py > cur_fmt["max_y"]:
+                            cur_fmt["max_y"] = float(py)
+                    except Exception:
+                        break
+            elif t == TQSDwg.DWGTYPE_TEXT:
+                if depth == 0:
+                    top_txts.append((
+                        int(dwg.iterator.level),
+                        float(dwg.iterator.textHeight),
+                        float(dwg.iterator.x1),
+                        float(dwg.iterator.y1),
+                        str(dwg.iterator.text or ""),
+                    ))
+                elif depth == 1 and cur_xref is not None and int(dwg.iterator.level) == 1:
+                    cur_xref["txts"].append(str(dwg.iterator.text or ""))
+    finally:
+        if aberto:
+            try:
+                dwg.file.Close()
+            except Exception:
+                pass
+
+    if not fmt_inserts:
+        raise ValueError(f"Nenhuma prancha ($A0/$A1/...) encontrada em '{nome_layout}.DWG'.")
+
+    # Reconstroi geometria da grade
+    v_u = _agrupar_coords_grade(vlines, tol=1.0)
+    h_u = _agrupar_coords_grade(hlines, tol=1.0)
+
+    if len(v_u) >= 2:
+        diffs_v = [round(v_u[i + 1] - v_u[i], 2) for i in range(len(v_u) - 1) if (v_u[i + 1] - v_u[i]) > 20.0]
+        cell_w = sorted(diffs_v)[len(diffs_v) // 2] if diffs_v else 160.0
+        cols_grade = max(1, len(v_u) - 1)
+        x0_g = v_u[0]
+    else:
+        cell_w = 160.0
+        cols_grade = 10
+        x0_g = min(f["x"] for f in fmt_inserts)
+
+    if len(h_u) >= 2:
+        diffs_h = [round(h_u[i + 1] - h_u[i], 2) for i in range(len(h_u) - 1) if (h_u[i + 1] - h_u[i]) > 20.0]
+        cell_h = sorted(diffs_h)[len(diffs_h) // 2] if diffs_h else 100.0
+        linhas_grade = max(1, len(h_u) - 1)
+        y_row0 = h_u[-1] - cell_h
+    else:
+        cell_h = 100.0
+        linhas_grade = 10
+        y_row0 = max(f["y"] for f in fmt_inserts)
+
+    # Monta os registros de pranchas existentes
+    pranchas_raw: List[dict] = []
+    for fi in fmt_inserts:
+        nm_f = fi["nome"]
+        fmt = cfg.formatos.get(nm_f)
+        if fmt is None:
+            # Tenta match case-insensitive no PLANTAS.DAT
+            for k_f, v_f in cfg.formatos.items():
+                if k_f.upper() == nm_f.upper():
+                    fmt = v_f
+                    break
+        if fmt is None:
+            bw = round(max(25.0, fi["max_x"] - fi["x"]), 2)
+            bh = round(max(20.0, fi["max_y"] - fi["y"]), 2)
+            if bw <= 26.0 and bh <= 21.0:
+                fmt = next(iter(cfg.formatos.values()), FormatoPrancha(nm_f, 118.9, 84.1))
+            else:
+                fmt = FormatoPrancha(nome=nm_f, largura=bw, altura=bh)
+
+        col_c = max(0, int(round((fi["x"] - x0_g) / max(1.0, cell_w))))
+        lin_r = max(0, int(round((y_row0 - fi["y"]) / max(1.0, cell_h))))
+        pranchas_raw.append({
+            "ox": fi["x"],
+            "oy": fi["y"],
+            "col": col_c,
+            "lin": lin_r,
+            "formato": fmt,
+            "numero": None,
+            "tipo_tabela": 0,
+            "desenhos": [],
+            "textos_livres": [],
+        })
+
+    def _encontrar_prancha_por_ponto(px: float, py: float, margem: float = 3.0) -> Optional[dict]:
+        for pr in pranchas_raw:
+            fmt = pr["formato"]
+            if (
+                pr["ox"] - margem <= px <= pr["ox"] + fmt.largura + margem
+                and pr["oy"] - margem <= py <= pr["oy"] + fmt.altura + margem
+            ):
+                return pr
+        # Fallback por celula da grade
+        c_p = int(math.floor((px - x0_g + 1.0) / max(1.0, cell_w)))
+        r_p = int(math.floor((y_row0 + cell_h - py + 1.0) / max(1.0, cell_h)))
+        for pr in pranchas_raw:
+            if pr["col"] == c_p and pr["lin"] == r_p:
+                return pr
+        return None
+
+    # Associa tabelas ($TAB / $TAB2)
+    for tipo_t, tx, ty in tab_inserts:
+        pr = _encontrar_prancha_por_ponto(tx, ty, margem=4.0)
+        if pr is not None:
+            pr["tipo_tabela"] = max(pr["tipo_tabela"], tipo_t)
+
+    # Associa textos de topo (PLn vs textos de reserva / NAO UTILIZAR)
+    for lv, h_t, tx, ty, txt in top_txts:
+        st = txt.strip()
+        if not st:
+            continue
+        pr = _encontrar_prancha_por_ponto(tx, ty, margem=4.0)
+        if pr is None:
+            continue
+        if st.upper().startswith("PL") and st[2:].strip().isdigit() and h_t <= 3.0:
+            pr["numero"] = int(st[2:].strip())
+        else:
+            pr["textos_livres"].append({
+                "x": round(tx - pr["ox"], 2),
+                "y": round(ty - pr["oy"], 2),
+                "h": round(h_t, 2),
+                "level": lv,
+                "texto": st,
+            })
+
+    # Associa todos os XREFs
+    rel_paths_usados = set()
+    for xr in xref_inserts:
+        parsed = _parse_xref_metadata(xr["txts"], pasta_edificio, xr["sc"])
+        if parsed is None:
+            continue
+        des, clip_j = parsed
+        cx_m = xr["x"] + des.w_papel * 0.5
+        cy_m = xr["y"] + des.h_papel * 0.5
+        pr = _encontrar_prancha_por_ponto(cx_m, cy_m, margem=6.0) or _encontrar_prancha_por_ponto(xr["x"], xr["y"], margem=6.0)
+        if pr is None:
+            continue
+        lx = round(xr["x"] - pr["ox"], 2)
+        ly = round(xr["y"] - pr["oy"], 2)
+        pr["desenhos"].append(
+            DesenhoAlocado(
+                desenho=des,
+                x=lx,
+                y=ly,
+                angulo=round(xr["ang"], 4),
+                clip_janela=clip_j,
+            )
+        )
+        rel_paths_usados.add(_norm_rel_path(des.rel_path))
+
+    # Ordena pranchas por posicao na grade (linha, coluna) e constroi PranchaMontada
+    pranchas_raw.sort(key=lambda d: (d["lin"], d["col"]))
+    pranchas_out: List[PranchaMontada] = []
+    for idx_p, pr in enumerate(pranchas_raw):
+        num = pr["numero"] if pr["numero"] is not None else (idx_p + 1)
+        txts_l = pr["textos_livres"]
+        txt_c = ""
+        lv_c = 221
+        h_c = 7.0
+        pos_c = None
+        extras = []
+        nao_util = False
+
+        if txts_l:
+            t0 = txts_l[0]
+            txt_c = t0["texto"]
+            lv_c = int(t0["level"])
+            h_c = float(t0["h"])
+            pos_c = (float(t0["x"]), float(t0["y"]))
+            extras = txts_l[1:]
+            if _norm_sem_acento(txt_c) == "nao utilizar" and not pr["desenhos"]:
+                nao_util = True
+
+        # Define rotulo descritivo do grupo para o preview
+        if nao_util:
+            grp_lbl = "NAO UTILIZAR"
+        elif pr["desenhos"]:
+            d0 = pr["desenhos"][0].desenho
+            grp_lbl = f"{d0.pasta} ({d0.categoria})"
+        elif txt_c:
+            grp_lbl = txt_c[:26]
+        else:
+            grp_lbl = "Base"
+
+        fmt = pr["formato"]
+        area_des = sum(a.desenho.w_papel * a.desenho.h_papel for a in pr["desenhos"])
+        area_fol = max(1.0, fmt.largura * fmt.altura - cfg.carimbo_w * cfg.carimbo_h)
+        aprov = min(100.0, 100.0 * area_des / area_fol) if pr["desenhos"] else 0.0
+
+        pranchas_out.append(
+            PranchaMontada(
+                numero=num,
+                formato=fmt,
+                grupo=grp_lbl,
+                incluir_tabela=(pr["tipo_tabela"] > 0),
+                tipo_tabela=pr["tipo_tabela"],
+                desenhos=pr["desenhos"],
+                aproveitamento_pct=aprov,
+                nao_utilizar=nao_util,
+                texto_central=txt_c,
+                existente=True,
+                nivel_texto_central=lv_c,
+                altura_texto_central=h_c,
+                pos_texto_central=pos_c,
+                textos_extras=extras,
+                col_grade=pr["col"],
+                lin_grade=pr["lin"],
+            )
+        )
+
+    return {
+        "caminho": caminho_real,
+        "nome": nome_layout,
+        "cols_grade": cols_grade,
+        "linhas_grade": linhas_grade,
+        "cell_w": cell_w,
+        "cell_h": cell_h,
+        "pranchas": pranchas_out,
+        "rel_paths_usados": rel_paths_usados,
+        "total_xrefs": sum(len(p.desenhos) for p in pranchas_out),
+    }
 
 
 # =============================================================================
@@ -1337,10 +2188,13 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     estado = {
         "raiz": "",
         "cfg": ConfigPlantasDat(),
+        "ordem_pavs": {},       # mapa nome_norm -> rank bottom-to-top (EDIFICIO.DAT)
+        "layout_base": None,    # dict de ler_layout_dwg_existente quando em modo incremental
         "desenhos": [],
         "sel": {},              # caminho_abs -> bool
         "cards": {},            # caminho_abs -> dict de widgets
         "pranchas": [],
+        "posicoes_grade": [],   # lista de (col, row) alinhada com estado["pranchas"]
         "modo_ferramenta": "mover",   # "mover" | "nao_utilizar"
         "painel_personalizar": False,
         "editado_manual": False,
@@ -1349,7 +2203,7 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         "pan_x": 0.0,
         "pan_y": 0.0,
         "view_meta": None,      # (cols, rows, cell_w, cell_h, tot_w, tot_h, sc, ox0, oy0)
-        "cell_hitboxes": [],    # (x1, y1, x2, y2, slot_num)
+        "cell_hitboxes": [],    # (x1, y1, x2, y2, slot_num, col, row)
         "des_hitboxes": [],     # (x1, y1, x2, y2, pr_idx, aloc_idx)
         "drag": None,           # estado do arraste atual (pan ou desenho)
         "sel_des": None,        # (pr_idx, aloc_idx) destacado no preview
@@ -1365,7 +2219,6 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     var_formato = tk.StringVar(value="A0")
     var_largura = tk.StringVar(value="118.9")
     var_altura = tk.StringVar(value="84.1")
-    var_agrupar = tk.StringVar(value="Pasta e Disciplina")
     var_ordem = tk.StringVar(value="Sequencial (01, 02...)")
     var_folga = tk.StringVar(value="2.0")
     var_cols = tk.StringVar(value="10")
@@ -1373,11 +2226,6 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     var_nao_utilizar = tk.StringVar(value="")
     var_tabela = tk.BooleanVar(value=True)
 
-    _MAPA_AGRUPAR = {
-        "Pasta e Disciplina": "pasta",
-        "Disciplina": "categoria",
-        "Otimizar tudo junto": "nenhum",
-    }
     _MAPA_ORDEM = {
         "Sequencial (01, 02...)": "sequencial",
         "Otimizar espaco": "otimizar",
@@ -1386,7 +2234,8 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     # --- CABECALHO ---
     hdr = tk.Frame(root, bg=C_BG_TOP, padx=18, pady=12)
     hdr.pack(fill="x")
-    tk.Frame(root, bg=C_BORDER, height=1).pack(fill="x")
+    hdr_sep = tk.Frame(root, bg=C_BORDER, height=1)
+    hdr_sep.pack(fill="x")
 
     hdr_l = tk.Frame(hdr, bg=C_BG_TOP)
     hdr_l.pack(side="left", fill="x", expand=True)
@@ -1409,6 +2258,31 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER
     )
     btn_trocar.pack(side="right")
+
+    btn_continuar = tk.Button(
+        hdr, text="Continuar Layout...",
+        bg=C_WHITE, fg="#0369a1", activebackground="#e0f2fe", activeforeground="#075985",
+        relief="flat", bd=0, padx=12, pady=6, font=("Segoe UI", 9, "bold"),
+        cursor="hand2", highlightthickness=1, highlightbackground="#7dd3fc"
+    )
+    btn_continuar.pack(side="right", padx=(0, 8))
+
+    # Banner discreto de Modo Incremental (oculto ate carregar um layout .DWG existente)
+    banner_base = tk.Frame(root, bg="#e0f2fe", padx=18, pady=6)
+    lbl_banner_base = tk.Label(
+        banner_base, text="", bg="#e0f2fe", fg="#075985",
+        font=("Segoe UI", 8, "bold"), anchor="w"
+    )
+    lbl_banner_base.pack(side="left", fill="x", expand=True)
+
+    btn_desvincular = tk.Button(
+        banner_base, text="✕ Desvincular layout",
+        bg=C_WHITE, fg="#0369a1", activebackground="#bae6fd", activeforeground="#0c4a6e",
+        relief="flat", bd=0, padx=9, pady=2, font=("Segoe UI", 8, "bold"),
+        cursor="hand2", highlightthickness=1, highlightbackground="#7dd3fc"
+    )
+    btn_desvincular.pack(side="right")
+    banner_base_sep = tk.Frame(root, bg="#bae6fd", height=1)
 
     # --- RODAPE (fixo embaixo) ---
     foot = tk.Frame(root, bg=C_BG_TOP, padx=18, pady=10)
@@ -1580,10 +2454,9 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     grid_cfg = tk.Frame(cfg_card, bg=C_CARD)
     grid_cfg.pack(fill="x")
 
-    # Linha principal limpa: Nome | Formato + Botao Personalizar | Agrupar por
+    # Linha principal limpa: Nome | Formato + Botao Personalizar
     tk.Label(grid_cfg, text="Nome do layout (em GERAIS):", bg=C_CARD, fg=C_MUTED, font=("Segoe UI", 8)).grid(row=0, column=0, sticky="w", padx=(0, 10))
-    tk.Label(grid_cfg, text="Formato da folha:", bg=C_CARD, fg=C_MUTED, font=("Segoe UI", 8)).grid(row=0, column=1, columnspan=2, sticky="w", padx=(0, 10))
-    tk.Label(grid_cfg, text="Agrupar por:", bg=C_CARD, fg=C_MUTED, font=("Segoe UI", 8)).grid(row=0, column=3, sticky="w")
+    tk.Label(grid_cfg, text="Formato da folha:", bg=C_CARD, fg=C_MUTED, font=("Segoe UI", 8)).grid(row=0, column=1, columnspan=2, sticky="w")
 
     ent_nome = tk.Entry(
         grid_cfg, textvariable=var_nome, bg=C_WHITE, fg=C_TEXT,
@@ -1591,7 +2464,7 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     )
     ent_nome.grid(row=1, column=0, sticky="ew", padx=(0, 10), pady=(2, 6), ipady=4)
 
-    cb_formato = ttk.Combobox(grid_cfg, textvariable=var_formato, state="readonly", font=("Segoe UI", 9), width=13)
+    cb_formato = ttk.Combobox(grid_cfg, textvariable=var_formato, state="readonly", font=("Segoe UI", 9), width=14)
     cb_formato.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(2, 6))
 
     btn_personalizar = tk.Button(
@@ -1600,18 +2473,11 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         relief="flat", bd=0, padx=10, pady=4, font=("Segoe UI", 8, "bold"),
         cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER
     )
-    btn_personalizar.grid(row=1, column=2, sticky="ew", padx=(0, 10), pady=(2, 6))
+    btn_personalizar.grid(row=1, column=2, sticky="ew", pady=(2, 6))
 
-    cb_agrupar = ttk.Combobox(
-        grid_cfg, textvariable=var_agrupar, state="readonly",
-        values=list(_MAPA_AGRUPAR.keys()), font=("Segoe UI", 9), width=17
-    )
-    cb_agrupar.grid(row=1, column=3, sticky="ew", pady=(2, 6))
-
-    grid_cfg.columnconfigure(0, weight=3)
+    grid_cfg.columnconfigure(0, weight=4)
     grid_cfg.columnconfigure(1, weight=2)
     grid_cfg.columnconfigure(2, weight=0)
-    grid_cfg.columnconfigure(3, weight=2)
 
     # Sub-painel PERSONALIZAR (OCULTO por padrao — so aparece ao clicar em Personalizar ou escolher Personalizado)
     painel_pers = tk.Frame(
@@ -1892,9 +2758,14 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         if pranchas and estado["raiz"]:
             btn_gerar.configure(state="normal", bg=C_ACCENT, fg=C_WHITE)
             tot_des = sum(len(p.desenhos) for p in pranchas)
+            n_base = sum(1 for p in pranchas if p.existente)
+            n_novas = len(pranchas) - n_base
             n_nu = sum(1 for p in pranchas if p.nao_utilizar)
             exced = sum(1 for p in pranchas for a in p.desenhos if a.alerta_excede)
-            txt_res = f"{tot_des} des. em {len(pranchas)} PL"
+            if n_base > 0:
+                txt_res = f"{n_base} base + {n_novas} novas ({tot_des} des.)"
+            else:
+                txt_res = f"{tot_des} des. em {len(pranchas)} PL"
             if n_nu:
                 txt_res += f" ({n_nu} N.U.)"
             if estado["editado_manual"]:
@@ -1920,10 +2791,12 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         folga = _ler_float_seguro(var_folga.get(), 2.0)
         cols_g = _ler_int_seguro(var_cols.get(), 10, minimo=1, maximo=20)
         linhas_g = _ler_int_seguro(var_linhas.get(), 10, minimo=1, maximo=20)
-        agrup = _MAPA_AGRUPAR.get(var_agrupar.get(), "pasta")
+        agrup = "caderno_g3"
         ordem_sel = _MAPA_ORDEM.get(var_ordem.get(), "sequencial")
         usar_tab = bool(var_tabela.get())
         slots_nu = parse_nao_utilizar(var_nao_utilizar.get())
+        lb = estado["layout_base"]
+        pranchas_base = lb["pranchas"] if lb else None
 
         pranchas = empacotar_pranchas(
             selecionados,
@@ -1936,6 +2809,9 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             altura_custom=alt_cm,
             nao_utilizar=slots_nu,
             ordenacao=ordem_sel,
+            ordem_pavs=estado["ordem_pavs"],
+            separar_pilares_lance=True,
+            pranchas_base=pranchas_base,
         )
         estado["pranchas"] = pranchas
         estado["editado_manual"] = False
@@ -1995,6 +2871,7 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         cv_prev.delete("all")
         estado["cell_hitboxes"] = []
         estado["des_hitboxes"] = []
+        estado["posicoes_grade"] = []
         estado["view_meta"] = None
         cw = max(200, cv_prev.winfo_width())
         ch = max(160, cv_prev.winfo_height())
@@ -2008,11 +2885,19 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             return
 
         cols = max(1, int(cols_g))
-        rows = max(max(1, int(linhas_g)), int(math.ceil(len(pranchas) / float(cols))))
+        posicoes_grade, rows_nec = calcular_posicoes_grade(pranchas, cols)
+        max_col_usada = max((c for (c, _r) in posicoes_grade), default=0)
+        cols = max(cols, max_col_usada + 1)
+        rows = max(max(1, int(linhas_g)), rows_nec)
+        estado["posicoes_grade"] = posicoes_grade
+
+        lb = estado["layout_base"]
+        min_cw = float(lb["cell_w"]) if lb else 160.0
+        min_ch = float(lb["cell_h"]) if lb else 100.0
         max_w = max(p.formato.largura for p in pranchas)
         max_h = max(p.formato.altura for p in pranchas)
-        cell_w = max(160.0, max_w + 5.0)
-        cell_h = max(100.0, max_h + 15.0)
+        cell_w = max(min_cw, max_w + 5.0)
+        cell_h = max(min_ch, max_h + 15.0)
 
         tot_w = cols * cell_w
         tot_h = rows * cell_h
@@ -2045,11 +2930,10 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                 by = (rows - 1 - r) * cell_h
                 cx1, cy1 = _xy(bx, by + cell_h)
                 cx2, cy2 = _xy(bx + cell_w, by)
-                estado["cell_hitboxes"].append((cx1, cy1, cx2, cy2, slot_n))
+                estado["cell_hitboxes"].append((cx1, cy1, cx2, cy2, slot_n, c, r))
 
         for pi, pr in enumerate(pranchas):
-            c = pi % cols
-            r = pi // cols
+            c, r = posicoes_grade[pi]
             fmt = pr.formato
             bx = c * cell_w
             by = (rows - 1 - r) * cell_h
@@ -2072,7 +2956,9 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                     justify="center"
                 )
             else:
-                cv_prev.create_rectangle(p1x, p1y, p2x, p2y, outline="#e2e8f0", fill="#111a2e", width=1)
+                borda_folha = "#38bdf8" if pr.existente else "#e2e8f0"
+                fill_folha = "#0f2035" if pr.existente else "#111a2e"
+                cv_prev.create_rectangle(p1x, p1y, p2x, p2y, outline=borda_folha, fill=fill_folha, width=1)
 
                 # Margem interna quando ampliado
                 if sheet_px_w >= 90:
@@ -2091,18 +2977,32 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                         font=("Segoe UI", max(7, min(11, int((c2x - c1x) * 0.25))), "bold")
                     )
 
-                # Tabela de ferros (canto superior direito)
-                if pr.incluir_tabela:
+                # Tabela de ferros ($TAB ou $TAB2 no canto superior direito)
+                t_tab = pr.tipo_tabela if pr.tipo_tabela else (1 if pr.incluir_tabela else 0)
+                if t_tab in (1, 2):
+                    tab_w_ef = cfg.tabela_w * (2.0 if t_tab == 2 else 1.0)
                     tx2 = bx + fmt.largura - fmt.margem_dir - 0.5
                     ty2 = by + fmt.altura - fmt.margem_sup - 0.5
-                    t1x, t1y = _xy(tx2 - cfg.tabela_w, ty2)
+                    t1x, t1y = _xy(tx2 - tab_w_ef, ty2)
                     t2x, t2y = _xy(tx2, ty2 - cfg.tabela_h)
                     cv_prev.create_rectangle(t1x, t1y, t2x, t2y, outline="#f59e0b", fill="#422006", width=1)
-                    if (t2x - t1x) >= 22:
+                    if (t2x - t1x) >= 20:
                         cv_prev.create_text(
                             (t1x + t2x) * 0.5, (t1y + t2y) * 0.5,
-                            text="TAB", fill="#fde68a", font=("Segoe UI", 7, "bold")
+                            text="TAB2" if t_tab == 2 else "TAB",
+                            fill="#fde68a", font=("Segoe UI", 7, "bold")
                         )
+
+                # Texto de reserva preservado (ex: FORMA TIPO 1, ESCADA...)
+                if pr.texto_central and not pr.desenhos:
+                    max_ch_tc = max(8, int(sheet_px_w / 5.5))
+                    cv_prev.create_text(
+                        (p1x + p2x) * 0.5, (p1y + p2y) * 0.5,
+                        text=pr.texto_central[:max_ch_tc],
+                        fill="#fde68a",
+                        font=("Segoe UI", max(7, min(12, int(sheet_px_w * 0.08))), "bold"),
+                        justify="center"
+                    )
 
                 # Desenhos encaixados
                 for di, aloc in enumerate(pr.desenhos):
@@ -2114,6 +3014,8 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                         cor_borda, cor_fill, lw = "#38bdf8", "#0c4a6e", 2
                     elif aloc.alerta_excede:
                         cor_borda, cor_fill, lw = "#f87171", "#450a0a", 1
+                    elif pr.existente:
+                        cor_borda, cor_fill, lw = "#38bdf8", "#162d47", 1
                     else:
                         cor_borda, cor_fill, lw = "#60a5fa", "#172554", 1
 
@@ -2134,15 +3036,17 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
 
             # Numero discreto PLn + formato + nome do grupo acima da folha
             if sheet_px_w >= 26:
+                tag_base = " [Base]" if pr.existente else ""
                 if sheet_px_w >= 135 and not pr.nao_utilizar and pr.grupo:
-                    rot_top = f"PL{pr.numero} ({fmt.nome})  |  {pr.grupo[:20]}"
+                    rot_top = f"PL{pr.numero} ({fmt.nome}){tag_base}  |  {pr.grupo[:20]}"
                 elif sheet_px_w >= 54:
-                    rot_top = f"PL{pr.numero} ({fmt.nome})"
+                    rot_top = f"PL{pr.numero} ({fmt.nome}){tag_base if sheet_px_w >= 90 else ''}"
                 else:
                     rot_top = f"PL{pr.numero}"
+                cor_top = "#f87171" if pr.nao_utilizar else ("#7dd3fc" if pr.existente else "#cbd5e1")
                 cv_prev.create_text(
                     p1x + 2, p1y - 4,
-                    text=rot_top, fill="#f87171" if pr.nao_utilizar else "#cbd5e1",
+                    text=rot_top, fill=cor_top,
                     font=("Segoe UI", 7, "bold"), anchor="sw"
                 )
 
@@ -2160,10 +3064,16 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                 return (pi, di)
         return None
 
+    def _buscar_prancha_em_celula(col_alvo: int, row_alvo: int) -> Optional[int]:
+        for idx_p, (c_p, r_p) in enumerate(estado["posicoes_grade"]):
+            if c_p == col_alvo and r_p == row_alvo:
+                return idx_p
+        return None
+
     def _on_prev_press_left(ev):
         mx, my = ev.x, ev.y
         if estado["modo_ferramenta"] == "nao_utilizar":
-            for x1, y1, x2, y2, slot_n in estado["cell_hitboxes"]:
+            for x1, y1, x2, y2, slot_n, _c, _r in estado["cell_hitboxes"]:
                 if x1 <= mx <= x2 and y1 <= my <= y2:
                     atuais = parse_nao_utilizar(var_nao_utilizar.get())
                     if slot_n in atuais:
@@ -2182,8 +3092,9 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             pr = estado["pranchas"][pi]
             aloc = pr.desenhos[di]
             cols, rows, cell_w, cell_h, _, _, _, _, _ = estado["view_meta"]
-            bx = (pi % cols) * cell_w
-            by = (rows - 1 - (pi // cols)) * cell_h
+            c_pi, r_pi = estado["posicoes_grade"][pi]
+            bx = c_pi * cell_w
+            by = (rows - 1 - r_pi) * cell_h
             wm = _canvas_para_mundo(mx, my)
             if wm:
                 estado["sel_des"] = (pi, di)
@@ -2216,13 +3127,15 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             cfg = estado["cfg"]
             folga = _ler_float_seguro(var_folga.get(), 2.0)
             ordem_sel = _MAPA_ORDEM.get(var_ordem.get(), "sequencial")
+            t_tab = pr.tipo_tabela if pr.tipo_tabela else (1 if pr.incluir_tabela else 0)
             alocs, aprov, _ = reempacotar_uma_prancha(
                 [a.desenho for a in pr.desenhos],
                 novo_fmt,
                 cfg,
-                incluir_tabela=pr.incluir_tabela,
+                incluir_tabela=(t_tab > 0),
                 folga=folga,
                 ordenacao=ordem_sel,
+                tipo_tabela=t_tab,
             )
             pr.desenhos = alocs
             pr.aproveitamento_pct = aprov
@@ -2257,14 +3170,15 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             except ValueError:
                 pass
 
-    def _alternar_tabela_prancha_individual(pi: int):
+    def _definir_tabela_prancha_individual(pi: int, tipo_tab: int):
         if pi < 0 or pi >= len(estado["pranchas"]):
             return
         pr = estado["pranchas"][pi]
         if pr.nao_utilizar:
             return
-        pr.incluir_tabela = not pr.incluir_tabela
-        if pr.desenhos:
+        pr.tipo_tabela = int(tipo_tab)
+        pr.incluir_tabela = bool(tipo_tab > 0)
+        if pr.desenhos and not pr.existente:
             cfg = estado["cfg"]
             folga = _ler_float_seguro(var_folga.get(), 2.0)
             ordem_sel = _MAPA_ORDEM.get(var_ordem.get(), "sequencial")
@@ -2275,21 +3189,24 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                 incluir_tabela=pr.incluir_tabela,
                 folga=folga,
                 ordenacao=ordem_sel,
+                tipo_tabela=pr.tipo_tabela,
             )
             pr.desenhos = alocs
             pr.aproveitamento_pct = aprov
         estado["editado_manual"] = True
         _redesenhar_atual()
+        lbl_t = {0: "Sem tabela", 1: "Tabela simples ($TAB)", 2: "Tabela dupla ($TAB2)"}.get(tipo_tab, "")
+        lbl_prev_status.configure(text=f"PL{pr.numero}: {lbl_t}", fg=C_ACCENT)
 
-    def _abrir_menu_prancha(ev, slot_n: int):
-        pi = slot_n - 1
+    def _abrir_menu_prancha(ev, pi: int, slot_n: int):
         if pi < 0 or pi >= len(estado["pranchas"]):
             return
         pr = estado["pranchas"][pi]
         cfg = estado["cfg"]
         menu = tk.Menu(root, tearoff=0)
+        tag_b = " [Base]" if pr.existente else ""
         menu.add_command(
-            label=f"PL{pr.numero}  -  Formato atual: {pr.formato.nome} ({pr.formato.largura:.1f}x{pr.formato.altura:.1f} cm)",
+            label=f"PL{pr.numero}{tag_b}  -  Formato: {pr.formato.nome} ({pr.formato.largura:.1f}x{pr.formato.altura:.1f} cm)",
             state="disabled"
         )
         menu.add_separator()
@@ -2305,12 +3222,23 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         )
         menu.add_separator()
         if not pr.nao_utilizar:
-            rot_tab = "✓ Remover Tabela de Ferros ($TAB)" if pr.incluir_tabela else "   Incluir Tabela de Ferros ($TAB)"
-            menu.add_command(label=rot_tab, command=lambda idx=pi: _alternar_tabela_prancha_individual(idx))
-        menu.add_command(
-            label="   Remover NAO UTILIZAR" if pr.nao_utilizar else "   Marcar como NAO UTILIZAR",
-            command=lambda sn=slot_n: _toggle_slot_nao_utilizar(sn),
-        )
+            t_tab = pr.tipo_tabela if pr.tipo_tabela else (1 if pr.incluir_tabela else 0)
+            for cod_t, rot_t in (
+                (0, "Sem tabela de ferros"),
+                (1, "Tabela simples ($TAB)"),
+                (2, "Tabela dupla ($TAB2)"),
+            ):
+                m_t = "✓ " if t_tab == cod_t else "   "
+                menu.add_command(
+                    label=f"{m_t}{rot_t}",
+                    command=lambda idx=pi, tt=cod_t: _definir_tabela_prancha_individual(idx, tt),
+                )
+            menu.add_separator()
+        if not pr.existente:
+            menu.add_command(
+                label="   Remover NAO UTILIZAR" if pr.nao_utilizar else "   Marcar como NAO UTILIZAR",
+                command=lambda sn=slot_n: _toggle_slot_nao_utilizar(sn),
+            )
         try:
             menu.tk_popup(ev.x_root, ev.y_root)
         finally:
@@ -2370,11 +3298,10 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             cy_m = gy + d.h_papel * 0.5
             c_dest = int(cx_m // cell_w)
             r_dest = (rows - 1) - int(cy_m // cell_h)
-            idx_dest = r_dest * cols + c_dest
+            idx_dest = _buscar_prancha_em_celula(c_dest, r_dest)
 
             if (
-                0 <= c_dest < cols
-                and 0 <= r_dest < rows
+                idx_dest is not None
                 and 0 <= idx_dest < len(estado["pranchas"])
                 and not estado["pranchas"][idx_dest].nao_utilizar
             ):
@@ -2390,8 +3317,9 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
                     estado["sel_des"] = (pi, di)
 
             pr_atual = estado["pranchas"][pi]
-            bx = (pi % cols) * cell_w
-            by = (rows - 1 - (pi // cols)) * cell_h
+            c_pi, r_pi = estado["posicoes_grade"][pi]
+            bx = c_pi * cell_w
+            by = (rows - 1 - r_pi) * cell_h
             fmt = pr_atual.formato
 
             nx = gx - bx
@@ -2411,18 +3339,20 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     def _on_prev_release(ev):
         dr = estado["drag"]
         estado["drag"] = None
-        # Clique simples com botao direito (sem arrastar) -> abre menu de formato individual da prancha
+        # Clique simples com botao direito (sem arrastar) -> abre menu de formato/$TAB/$TAB2 da prancha
         if dr and dr["tipo"] == "pan" and dr.get("origem_btn") == 3 and not dr.get("moveu"):
-            for x1, y1, x2, y2, slot_n in estado["cell_hitboxes"]:
+            for x1, y1, x2, y2, slot_n, c_h, r_h in estado["cell_hitboxes"]:
                 if x1 <= ev.x <= x2 and y1 <= ev.y <= y2:
-                    _abrir_menu_prancha(ev, slot_n)
+                    pi = _buscar_prancha_em_celula(c_h, r_h)
+                    if pi is not None:
+                        _abrir_menu_prancha(ev, pi, slot_n)
                     return
 
     def _on_prev_hover(ev):
         if estado["drag"] is not None:
             return
         if estado["modo_ferramenta"] == "nao_utilizar":
-            for x1, y1, x2, y2, slot_n in estado["cell_hitboxes"]:
+            for x1, y1, x2, y2, slot_n, _c, _r in estado["cell_hitboxes"]:
                 if x1 <= ev.x <= x2 and y1 <= ev.y <= y2:
                     lbl_prev_status.configure(
                         text=f"Modo NAO UTILIZAR: clique para alternar PL{slot_n}",
@@ -2445,7 +3375,7 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         else:
             cv_prev.configure(cursor="fleur")
             lbl_prev_status.configure(
-                text="Scroll = Zoom  |  Arraste desenhos para mover  |  Clique direito na prancha = trocar formato (A0/A0L/A1/A1L)",
+                text="Scroll = Zoom  |  Arraste desenhos para mover  |  Clique direito na prancha = trocar formato ou tabela ($TAB / $TAB2)",
                 fg=C_SUBTLE
             )
 
@@ -2581,8 +3511,12 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             l1.pack(fill="x")
 
             sub_t = f"1:{d.scale:g}  |  {d.w_papel:.1f} x {d.h_papel:.1f} cm"
+            lb_cur = estado["layout_base"]
+            ja_no_layout = bool(lb_cur and (_norm_rel_path(d.rel_path) in lb_cur["rel_paths_usados"]))
+            if ja_no_layout:
+                sub_t += "  •  ja no layout"
             l2 = tk.Label(
-                txt_f, text=sub_t, bg=bg_i, fg=C_SUBTLE,
+                txt_f, text=sub_t, bg=bg_i, fg="#0284c7" if ja_no_layout else C_SUBTLE,
                 font=("Segoe UI", 7), anchor="w", cursor="hand2"
             )
             l2.pack(fill="x")
@@ -2668,20 +3602,32 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
             return
 
         agrupados: Dict[str, List[DesenhoInfo]] = {}
-        for d in vis:
-            ch = f"{d.pasta} — {d.categoria}"
-            agrupados.setdefault(ch, []).append(d)
-
-        tem_busca = bool(var_busca.get().strip())
+        meta_grp_esq: Dict[str, tuple] = {}
+        ordem_pavs_cur = estado["ordem_pavs"]
         _ord_cat_esq = {
             "Locacao": 1, "Formas": 2, "Fundacoes": 3, "Pilares": 4,
             "Vigas": 5, "Lajes": 6, "Puncao": 7, "Escadas": 8,
             "Detalhes Gerais": 9, "Outros": 10,
         }
-        chaves_ord = sorted(
-            agrupados.keys(),
-            key=lambda k: (min(_ord_cat_esq.get(x.categoria, 9) for x in agrupados[k]), _chave_ordem_natural(k)),
-        )
+        for d in vis:
+            if d.categoria == "Pilares":
+                lance_p = extrair_lance_pilar(d)
+                if lance_p is not None:
+                    ch = f"{d.pasta} — Lance {lance_p:02d}"
+                    sk = (_ord_cat_esq.get(d.categoria, 9), lance_p, _chave_ordem_natural(ch))
+                else:
+                    ch = f"{d.pasta} — {d.categoria}"
+                    sk = (_ord_cat_esq.get(d.categoria, 9), 999, _chave_ordem_natural(ch))
+            else:
+                r_pav, _pav_lbl = extrair_rank_pavimento(d, ordem_pavs_cur)
+                ch = f"{d.pasta} — {d.categoria}"
+                sk = (_ord_cat_esq.get(d.categoria, 9), r_pav, _chave_ordem_natural(ch))
+            agrupados.setdefault(ch, []).append(d)
+            if ch not in meta_grp_esq or sk < meta_grp_esq[ch]:
+                meta_grp_esq[ch] = sk
+
+        tem_busca = bool(var_busca.get().strip())
+        chaves_ord = sorted(agrupados.keys(), key=lambda k: meta_grp_esq[k])
 
         for ch in chaves_ord:
             itens_grp = sorted(agrupados[ch], key=lambda d: _chave_ordem_natural(d.nome))
@@ -2796,14 +3742,86 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     btn_limpar_busca.configure(command=_limpar_busca)
     ent_busca.bind("<KeyRelease>", lambda e: _renderizar_arvore_esquerda(forcar_abrir_se_busca=True))
 
+    def _atualizar_banner_base():
+        lb = estado["layout_base"]
+        if lb:
+            n_pl = len(lb["pranchas"])
+            prox_pl = max((p.numero for p in lb["pranchas"]), default=0) + 1
+            lbl_banner_base.configure(
+                text=(
+                    f"Continuando layout: {lb['nome']}.DWG  |  "
+                    f"{n_pl} pranchas base ({lb['total_xrefs']} desenhos)  |  "
+                    f"Grade {lb['cols_grade']}x{lb['linhas_grade']} ({lb['cell_w']:.0f}x{lb['cell_h']:.0f} cm)  |  "
+                    f"Novas a partir de PL{prox_pl}"
+                )
+            )
+            banner_base.pack(fill="x", after=hdr_sep)
+            banner_base_sep.pack(fill="x", after=banner_base)
+        else:
+            banner_base.pack_forget()
+            banner_base_sep.pack_forget()
+
+    def _desvincular_layout_base():
+        estado["layout_base"] = None
+        _atualizar_banner_base()
+        nome_edf = os.path.basename(estado["raiz"].rstrip("\\/")) or "EDIFICIO"
+        var_nome.set(f"G3_{nome_edf[:24]}")
+        var_cols.set("10")
+        var_linhas.set("10")
+        for d in estado["desenhos"]:
+            estado["sel"][d.caminho_abs] = True
+        _renderizar_arvore_esquerda(forcar_abrir_se_busca=False)
+        _recalcular_e_desenhar()
+
+    def _carregar_layout_base():
+        from tkinter import messagebox
+        pasta_ini = os.path.join(estado["raiz"], "GERAIS") if estado["raiz"] else r"C:\TQS"
+        if not os.path.isdir(pasta_ini):
+            pasta_ini = estado["raiz"] or r"C:\TQS"
+        arq = filedialog.askopenfilename(
+            title="Selecione o Layout de Plantas (.DWG) para continuar",
+            initialdir=pasta_ini,
+            filetypes=[("Layout TQS (*.DWG)", "*.dwg;*.DWG"), ("Todos os arquivos", "*.*")],
+            parent=root,
+        )
+        if not arq:
+            return
+        try:
+            lb = ler_layout_dwg_existente(arq, estado["cfg"], estado["raiz"])
+        except Exception as exc:
+            messagebox.showerror("Erro ao ler Layout", str(exc), parent=root)
+            return
+
+        estado["layout_base"] = lb
+        var_nome.set(lb["nome"])
+        var_cols.set(str(lb["cols_grade"]))
+        var_linhas.set(str(lb["linhas_grade"]))
+        var_nao_utilizar.set("")
+
+        # Desmarca automaticamente desenhos ja presentes no layout base para focar nos novos
+        usados = lb["rel_paths_usados"]
+        for d in estado["desenhos"]:
+            estado["sel"][d.caminho_abs] = (_norm_rel_path(d.rel_path) not in usados)
+
+        estado["zoom"] = 1.0
+        estado["pan_x"] = 0.0
+        estado["pan_y"] = 0.0
+        _atualizar_banner_base()
+        _renderizar_arvore_esquerda(forcar_abrir_se_busca=False)
+        _recalcular_e_desenhar()
+
     def _carregar_edificio(caminho_base):
         raiz = _localizar_raiz_edificio(caminho_base)
         estado["raiz"] = raiz
+        estado["layout_base"] = None
+        _atualizar_banner_base()
         lbl_edf.configure(text=f"Edificio: {raiz}  (escaneando desenhos...)")
         root.update_idletasks()
 
         cfg = ler_plantas_dat(raiz)
         estado["cfg"] = cfg
+        ordem_pavs = ler_ordem_pavimentos_edificio(raiz)
+        estado["ordem_pavs"] = ordem_pavs
         fmts = list(cfg.formatos.keys()) + ["Personalizado"]
         cb_formato.configure(values=fmts)
         fmt_pref = "A0G3" if "A0G3" in cfg.formatos else ("A0" if "A0" in cfg.formatos else cfg.formato_padrao)
@@ -2828,8 +3846,10 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         estado["filtro_cat"] = "Todos"
         var_busca.set("")
 
+        n_pavs_u = len(set(ordem_pavs.values())) if ordem_pavs else 0
+        pav_info = f"  |  {n_pavs_u} pav." if n_pavs_u else ""
         lbl_edf.configure(
-            text=f"Edificio: {raiz}  |  Carimbo {cfg.carimbo_w:.1f}x{cfg.carimbo_h:.1f} cm  |  {len(desenhos)} desenhos"
+            text=f"Edificio: {raiz}  |  Carimbo {cfg.carimbo_w:.1f}x{cfg.carimbo_h:.1f} cm{pav_info}  |  {len(desenhos)} desenhos"
         )
         _renderizar_arvore_esquerda(forcar_abrir_se_busca=False)
         _recalcular_e_desenhar()
@@ -2845,23 +3865,26 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
 
     def _confirmar(ev=None):
         selecionados = [d for d in estado["desenhos"] if estado["sel"].get(d.caminho_abs, False)]
-        if not selecionados or not estado["raiz"]:
+        if (not selecionados and not estado["pranchas"]) or not estado["raiz"]:
             return
         nm = (var_nome.get() or "G3_PRANCHAS").strip()
         if nm.lower().endswith(".dwg"):
             nm = nm[:-4]
         larg_cm, alt_cm = _ler_dimensoes_atuais()
+        lb = estado["layout_base"]
         resultado["dados"] = {
             "raiz": estado["raiz"],
             "nome_saida": nm,
             "formato": var_formato.get() or estado["cfg"].formato_padrao,
             "largura_custom": larg_cm,
             "altura_custom": alt_cm,
-            "agrupar_por": _MAPA_AGRUPAR.get(var_agrupar.get(), "pasta"),
+            "agrupar_por": "caderno_g3",
             "ordenacao": _MAPA_ORDEM.get(var_ordem.get(), "sequencial"),
             "folga": _ler_float_seguro(var_folga.get(), 2.0),
             "cols_grade": _ler_int_seguro(var_cols.get(), 10, minimo=1, maximo=20),
             "linhas_grade": _ler_int_seguro(var_linhas.get(), 10, minimo=1, maximo=20),
+            "cell_w_min": float(lb["cell_w"]) if lb else 160.0,
+            "cell_h_min": float(lb["cell_h"]) if lb else 100.0,
             "nao_utilizar": sorted(parse_nao_utilizar(var_nao_utilizar.get())),
             "tabela_em_armacao": bool(var_tabela.get()),
             "desenhos": [asdict(d) for d in selecionados],
@@ -2874,6 +3897,8 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
         root.destroy()
 
     btn_trocar.configure(command=_trocar_edificio)
+    btn_continuar.configure(command=_carregar_layout_base)
+    btn_desvincular.configure(command=_desvincular_layout_base)
     btn_personalizar.configure(command=_toggle_personalizar)
     btn_modo_mover.configure(command=lambda: _definir_modo_ferramenta("mover"))
     btn_modo_nu.configure(command=lambda: _definir_modo_ferramenta(
@@ -2886,7 +3911,6 @@ def _executar_dialogo_montar_tk(pasta_inicial: str = "") -> Optional[dict]:
     cb_formato.bind("<<ComboboxSelected>>", _on_formato_selecionado)
     ent_larg.bind("<KeyRelease>", _on_dimensao_digitada)
     ent_alt.bind("<KeyRelease>", _on_dimensao_digitada)
-    cb_agrupar.bind("<<ComboboxSelected>>", _recalcular_e_desenhar)
     cb_ordem.bind("<<ComboboxSelected>>", _recalcular_e_desenhar)
     ent_folga.bind("<KeyRelease>", _recalcular_e_desenhar)
     ent_cols.bind("<KeyRelease>", _recalcular_e_desenhar)
@@ -2994,17 +4018,20 @@ def meucmd(eag, tqsjan):
             if not desenhos:
                 eag.msg.Print("G3 Montar Prancha: nenhum desenho selecionado.")
                 return
+            ordem_pavs = ler_ordem_pavimentos_edificio(raiz)
             pranchas = empacotar_pranchas(
                 desenhos,
                 cfg,
                 nome_formato=res.get("formato") or cfg.formato_padrao,
                 folga=float(res.get("folga", 2.0)),
-                agrupar_por=res.get("agrupar_por", "pasta"),
+                agrupar_por=res.get("agrupar_por", "caderno_g3"),
                 tabela_em_armacao=bool(res.get("tabela_em_armacao", True)),
                 largura_custom=res.get("largura_custom"),
                 altura_custom=res.get("altura_custom"),
                 nao_utilizar=set(res.get("nao_utilizar") or []),
                 ordenacao=res.get("ordenacao", "sequencial"),
+                ordem_pavs=ordem_pavs,
+                separar_pilares_lance=True,
             )
 
         if not pranchas:
@@ -3022,6 +4049,8 @@ def meucmd(eag, tqsjan):
             cfg,
             cols_grade=int(res.get("cols_grade", 10)),
             linhas_grade=int(res.get("linhas_grade", 10)),
+            cell_w_min=float(res.get("cell_w_min", 160.0)),
+            cell_h_min=float(res.get("cell_h_min", 100.0)),
         )
 
         cnt_fmts: Dict[str, int] = {}
@@ -3033,9 +4062,11 @@ def meucmd(eag, tqsjan):
             f"G3 MONTAR PRANCHA: {len(pranchas)} prancha(s) ({res_fmts}) geradas!"
         ))
         for p in pranchas:
-            tab_s = " +TAB" if p.incluir_tabela else ""
+            t_tab = p.tipo_tabela if p.tipo_tabela else (1 if p.incluir_tabela else 0)
+            tab_s = " +TAB2" if t_tab == 2 else (" +TAB" if t_tab == 1 else "")
+            base_s = " [BASE]" if p.existente else ""
             eag.msg.Print(_safe_latin1(
-                f"  PL{p.numero:<2d} | {p.formato.nome:<6s} | {p.grupo:<26s} | {len(p.desenhos):2d} des. | {p.aproveitamento_pct:5.1f}%{tab_s}"
+                f"  PL{p.numero:<3d} | {p.formato.nome:<6s} | {p.grupo:<26s} | {len(p.desenhos):2d} des. | {p.aproveitamento_pct:5.1f}%{tab_s}{base_s}"
             ))
         eag.msg.Print(_safe_latin1(f"Arquivo salvo em: {arq_final}"))
         eag.msg.Print(_safe_latin1(f"Para abrir: Gerais > Impressao > Editar Plantas > {nome_saida}"))
@@ -3110,25 +4141,29 @@ def main_cli():
     if not desenhos:
         return
 
+    ordem_pavs = ler_ordem_pavimentos_edificio(pasta_edf)
     pranchas = empacotar_pranchas(
         desenhos,
         cfg,
         nome_formato=formato_escolhido,
         folga=args.folga,
-        agrupar_por="pasta",
+        agrupar_por="caderno_g3",
         tabela_em_armacao=(not args.sem_tabela),
         largura_custom=args.largura,
         altura_custom=args.altura,
         nao_utilizar=parse_nao_utilizar(args.nao_utilizar),
         ordenacao=args.ordenacao,
+        ordem_pavs=ordem_pavs,
+        separar_pilares_lance=True,
     )
 
     print(f"\n[EMPACOTAMENTO] {len(pranchas)} pranchas ({formato_escolhido}) geradas:")
     for p in pranchas:
         exced = sum(1 for a in p.desenhos if a.alerta_excede)
         aviso = f" [!] {exced} excede formato" if exced else ""
-        tab_s = " +TAB" if p.incluir_tabela else ""
-        print(f"  PL{p.numero:<2d} | {p.grupo:<32s} | {len(p.desenhos):2d} desenhos | {p.aproveitamento_pct:5.1f}%{tab_s}{aviso}")
+        t_tab = p.tipo_tabela if p.tipo_tabela else (1 if p.incluir_tabela else 0)
+        tab_s = " +TAB2" if t_tab == 2 else (" +TAB" if t_tab == 1 else "")
+        print(f"  PL{p.numero:<3d} | {p.grupo:<32s} | {len(p.desenhos):2d} desenhos | {p.aproveitamento_pct:5.1f}%{tab_s}{aviso}")
 
     pasta_gerais = os.path.join(pasta_edf, "GERAIS")
     os.makedirs(pasta_gerais, exist_ok=True)

@@ -65,6 +65,7 @@ from cotas.tqs_dim import (
     _desativar_texto_manual_cota,
     criar_dim_horizontal,
     criar_dim_vertical,
+    criar_dim_alinhada,
     _substituir_ipocot_por_primitivos,
     _organizar_cotas_apertadas,
     cota_ja_existe,
