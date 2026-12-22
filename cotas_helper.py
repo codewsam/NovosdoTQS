@@ -98,7 +98,7 @@ from cotas.modo_detalhes import (
 from cotas.modo_corte import (
     cotar_corte_vertical,
 )
-from cotas.dialogo_ui import (
+from cotas.visualizador.dialogo_ui import (
     _localizar_pythonw_cotas,
     _executar_dialogo_cotas_tk,
     pedir_modo_cotas,
@@ -195,7 +195,7 @@ def cmd_criar_cotas(eag, tqsjan):
         dwg = tqsjan.dwg
         preview_data = None
         try:
-            from cotas.preview_engine import gerar_dados_preview
+            from cotas.visualizador.preview_engine import gerar_dados_preview
             preview_data = gerar_dados_preview(dwg)
         except Exception:
             preview_data = None
@@ -215,7 +215,7 @@ def cmd_criar_cotas(eag, tqsjan):
             aplicou_org = False
             n_mv = n_cr = n_st = 0
             if escolha.get("aplicar_org_v2") and isinstance(escolha.get("org_v2_plano"), dict):
-                from cotas.organizar_v2 import aplicar_organizacao_v2
+                from cotas.visualizador.organizar_v2 import aplicar_organizacao_v2
                 n_mv, n_cr, n_st = aplicar_organizacao_v2(dwg, escolha["org_v2_plano"])
                 aplicou_org = True
             if cotas_aprov:
@@ -265,7 +265,7 @@ def cmd_criar_cotas(eag, tqsjan):
                 eag.msg.PrintStatus("Nenhuma acao selecionada.")
         elif modo == "inverter_organizar":
             if escolha.get("usar_org_v2") and isinstance(escolha.get("org_v2_plano"), dict):
-                from cotas.organizar_v2 import aplicar_organizacao_v2
+                from cotas.visualizador.organizar_v2 import aplicar_organizacao_v2
                 n_mv, n_cr, n_st = aplicar_organizacao_v2(dwg, escolha["org_v2_plano"])
                 tqsjan.Regen()
                 eag.msg.Print(
@@ -279,7 +279,7 @@ def cmd_criar_cotas(eag, tqsjan):
         elif modo == "completo":
             criadas = 0
             if escolha.get("comp_inverter", True):
-                from cotas.organizar_v2 import calcular_organizacao_v2, aplicar_organizacao_v2
+                from cotas.visualizador.organizar_v2 import calcular_organizacao_v2, aplicar_organizacao_v2
                 plano_v2 = calcular_organizacao_v2(dwg)
                 if isinstance(plano_v2, dict) and plano_v2.get("ok"):
                     aplicar_organizacao_v2(dwg, plano_v2)

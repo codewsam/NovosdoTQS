@@ -10,7 +10,7 @@ try:
 except Exception:
     TQSDwg = None
 
-from .arredondar import arredondar_valor_cota, formatar_valor_cota
+from ..arredondar import arredondar_valor_cota, formatar_valor_cota
 
 
 class _DryRunDim(object):
@@ -269,7 +269,7 @@ def _extrair_fundo_planta(dwg):
 
     # Coleta linhas de cotas IPOCOT ja existentes dentro da area da planta
     try:
-        from .tqs_dim import coletar_cotas_existentes
+        from ..tqs_dim import coletar_cotas_existentes
         for c in coletar_cotas_existentes(dwg, nivel_cota=None):
             if c.get("tipo") != "IPOCOT":
                 continue
@@ -350,7 +350,7 @@ def gerar_dados_preview(dwg):
     # 2) Modo Interno (preserva cubetas N208 quando houver; senao usa motor multi-angulo com grupos)
     tag_ref[0] = "interno"
     try:
-        from .modo_interno import tem_cubetas_nivel_208, calcular_cotas_interno_automatico
+        from ..modo_interno import tem_cubetas_nivel_208, calcular_cotas_interno_automatico
         if tem_cubetas_nivel_208(dwg):
             cot.cotar_interno(arredondar_valores=False)
         else:
@@ -376,7 +376,7 @@ def gerar_dados_preview(dwg):
 
     # 4) Perimetro Automatico (calculo geometrico puro reutilizando os dados ja extraidos)
     try:
-        from .modo_perimetro import calcular_cotas_perimetro_automatico
+        from ..modo_perimetro import calcular_cotas_perimetro_automatico
         cotas_perim = calcular_cotas_perimetro_automatico(
             fundo.get("pilares") or [],
             fundo.get("vigas") or [],
@@ -473,7 +473,7 @@ def simular_inverter_e_organizar_arquivo(dwg_path):
     if not dwg_path or not os.path.exists(dwg_path):
         return {"ok": False, "erro": "Arquivo DWG nao encontrado no disco."}
 
-    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    raiz = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if raiz not in sys.path:
         sys.path.insert(0, raiz)
 
@@ -564,8 +564,8 @@ if __name__ == "__main__":
         dwg_p = sys.argv[2]
         out_p = sys.argv[3]
         # Import relativo funciona quando executado via caminho absoluto garantindo raiz no sys.path
-        _dir_c = os.path.dirname(os.path.abspath(__file__))
-        _dir_r = os.path.dirname(_dir_c)
+        _dir_v = os.path.dirname(os.path.abspath(__file__))
+        _dir_r = os.path.dirname(os.path.dirname(_dir_v))
         if _dir_r not in sys.path:
             sys.path.insert(0, _dir_r)
         res = simular_inverter_e_organizar_arquivo(dwg_p)

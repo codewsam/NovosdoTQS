@@ -473,7 +473,7 @@ def posicionar_texto_ultima_cota(dwg, tx_centro, ty_centro, ang_alvo=None, forca
 
     # Calcula o centro real onde o TQS colocou o texto (ancora SW do texto no TQS)
     try:
-        from .fonte_tqs import medir_texto_tqs
+        from .visualizador.fonte_tqs import medir_texto_tqs
         w_txt, _ = medir_texto_tqs(txt, h)
         if w_txt <= 0.0:
             w_txt = max(0.8 * h, (len(txt) - 0.2) * h)

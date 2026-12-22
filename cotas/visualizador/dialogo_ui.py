@@ -16,12 +16,13 @@ import math
 import shutil
 import subprocess
 
-_DIR_COTAS = os.path.dirname(os.path.abspath(__file__))
+_DIR_VIS = os.path.dirname(os.path.abspath(__file__))
+_DIR_COTAS = os.path.dirname(_DIR_VIS)
 _DIR_RAIZ = os.path.dirname(_DIR_COTAS)
 if _DIR_RAIZ not in sys.path:
     sys.path.insert(0, _DIR_RAIZ)
 
-from cotas.fonte_tqs import medir_texto_tqs, desenhar_texto_tqs
+from cotas.visualizador.fonte_tqs import medir_texto_tqs, desenhar_texto_tqs
 from cotas.arredondar import arredondar_valor_cota, formatar_valor_cota
 
 
@@ -251,6 +252,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
     var_org_sob_p_viga = tk.BooleanVar(master=root, value=True)
     var_org_sob_corte = tk.BooleanVar(master=root, value=True)
     var_org_sob_cota = tk.BooleanVar(master=root, value=True)
+    # Permite que "Resolver" mova blocos de pilares (> 2 cm, com seta TQS se longe) quando marcado
+    var_sob_mover_pilar = tk.BooleanVar(master=root, value=False)
     # Opcoes do menu suspenso de "Linha livre"
     var_livre_esp = tk.BooleanVar(master=root, value=True)
     var_livre_grudar = tk.BooleanVar(master=root, value=True)
@@ -668,10 +671,11 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         )
         btn_org_reset.pack(side="left", padx=(0, 4))
 
-        tk.Label(
+        lbl_pilar_lock = tk.Label(
             org_bar, text="🔒 Pilares ≤ 2 cm", bg="#f1f5f9", fg="#475569",
             font=("Segoe UI", 7, "bold"), padx=6, pady=2
-        ).pack(side="right")
+        )
+        lbl_pilar_lock.pack(side="right")
 
         prev_frame = tk.Frame(col_prev, bg=C_CANVAS_BG, highlightthickness=1, highlightbackground=C_BORDER)
         prev_frame.pack(fill="both", expand=True)
@@ -751,8 +755,15 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         lbl_sobrep_tit.pack(fill="x", pady=(0, 4))
         tk.Frame(sobrep_pop, bg="#1e293b", height=1).pack(fill="x", pady=(0, 4))
 
+        def _atualizar_badge_pilar_lock():
+            if bool(var_sob_mover_pilar.get()):
+                lbl_pilar_lock.configure(text="🔓 Pilares livres", bg="#fef3c7", fg="#92400e")
+            else:
+                lbl_pilar_lock.configure(text="🔒 Pilares ≤ 2 cm", bg="#f1f5f9", fg="#475569")
+
         def _on_sob_opt_change():
             estado["achar_sobrep"] = True
+            _atualizar_badge_pilar_lock()
             preview_api["redesenhar"]()
 
         sobrep_cotas_box = tk.Frame(sobrep_pop, bg="#111827")
@@ -794,16 +805,29 @@ def _executar_dialogo_cotas_tk(preview_data=None):
 
         sobrep_cotas_box.pack(fill="x")
 
+        sobrep_sep_pil = tk.Frame(sobrep_pop, bg="#1e293b", height=1)
+        sobrep_sep_pil.pack(fill="x", pady=(5, 4))
+        sobrep_pil_row = tk.Frame(sobrep_pop, bg="#111827")
+        sobrep_pil_row.pack(fill="x", pady=1)
+        tk.Label(sobrep_pil_row, text="●", bg="#111827", fg="#a855f7", font=("Segoe UI", 7)).pack(side="left", padx=(0, 4))
+        tk.Checkbutton(
+            sobrep_pil_row, text="Pode mover pilar?", variable=var_sob_mover_pilar,
+            bg="#111827", fg="#fde68a", activebackground="#111827", activeforeground="#ffffff",
+            selectcolor="#0f172a", font=("Segoe UI", 8, "bold"), anchor="w", cursor="hand2",
+            bd=0, highlightthickness=0, command=_on_sob_opt_change
+        ).pack(side="left", fill="x", expand=True)
+
         def _atualizar_conteudo_sobrep_drop():
             eh_org = (estado["modo"] == "inverter_organizar")
             sobrep_cotas_box.pack_forget()
             sobrep_org_box.pack_forget()
             if eh_org:
                 lbl_sobrep_tit.configure(text="SOBREPOSIÇÕES (ORGANIZAR)")
-                sobrep_org_box.pack(fill="x")
+                sobrep_org_box.pack(fill="x", before=sobrep_sep_pil)
             else:
                 lbl_sobrep_tit.configure(text="SOBREPOSIÇÕES (COTAS)")
-                sobrep_cotas_box.pack(fill="x")
+                sobrep_cotas_box.pack(fill="x", before=sobrep_sep_pil)
+            _atualizar_badge_pilar_lock()
 
         def _fechar_sobrep_drop():
             if sobrep_drop_aberto[0]:
@@ -993,7 +1017,10 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             "ferramenta": "mover",   # "mover" | "trocar_lado" | "empilhar" | "resetar"
             "erro": "" if org_itens else "Sem dados de textos para organizar.",
             "hover_id": None,
+            "hover_seta_id": None,
             "drag_item": None,
+            "drag_seta_item": None,
+            "drag_seta_snap_pilar": None,
             "drag_grupo": [],
             "drag_snap": [],
             "drag_moved": False,
@@ -1839,12 +1866,66 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             alvo_l = lista if lista is not None else _lista_textos_interativos()
             return [x for x in alvo_l if x.get("grupo") == grp]
 
+        def _achar_ponta_seta_sob_mouse(sx, sy, lista=None):
+            """Retorna o item cuja ponta da seta (seta_alvo) esta sob o cursor (<= 13 px)."""
+            cats_on = _org_cats_ativas()
+            melhor = None
+            melhor_d = 13.5
+            for it in (lista if lista is not None else _lista_textos_interativos()):
+                if it["cat"] not in cats_on:
+                    continue
+                sa = it.get("seta_alvo")
+                if not (isinstance(sa, (list, tuple)) and len(sa) == 2):
+                    continue
+                ax_s, ay_s = _w2s(sa[0], sa[1])
+                d = math.hypot(sx - ax_s, sy - ay_s)
+                if d < melhor_d:
+                    melhor_d = d
+                    melhor = it
+            return melhor
+
+        def _snappar_ponta_seta_mundo(wx, wy):
+            """Snappa a ponta da seta ao pilar mais proximo (ou face de viga) para trocar o pilar alvo."""
+            sc_cur = max(0.02, cam["scale"])
+            tol_p = max(20.0, 14.0 / sc_cur)
+            melhor_p = None
+            melhor_dp = tol_p
+            for pts, paabb, pcx, pcy in pilares_col:
+                # Se cursor esta dentro da AABB do pilar (com pequena folga), gruda imediatamente
+                if (paabb[0] - 6.0 <= wx <= paabb[2] + 6.0 and paabb[1] - 6.0 <= wy <= paabb[3] + 6.0):
+                    return round(pcx, 2), round(pcy, 2), pts
+                d = math.hypot(wx - pcx, wy - pcy)
+                if d < melhor_dp:
+                    melhor_dp = d
+                    melhor_p = (pcx, pcy, pts)
+            if melhor_p is not None:
+                return round(melhor_p[0], 2), round(melhor_p[1], 2), melhor_p[2]
+
+            tol_v = max(10.0, 9.0 / sc_cur)
+            melhor_v = None
+            melhor_dv = tol_v
+            for vx1, vy1, vx2, vy2, vaabb in vigas_col:
+                if wx < vaabb[0] - tol_v or wx > vaabb[2] + tol_v or wy < vaabb[1] - tol_v or wy > vaabb[3] + tol_v:
+                    continue
+                dxv, dyv = vx2 - vx1, vy2 - vy1
+                l2 = dxv * dxv + dyv * dyv
+                t = max(0.0, min(1.0, ((wx - vx1) * dxv + (wy - vy1) * dyv) / l2)) if l2 > 1e-9 else 0.0
+                qx, qy = vx1 + t * dxv, vy1 + t * dyv
+                d = math.hypot(wx - qx, wy - qy)
+                if d < melhor_dv:
+                    melhor_dv = d
+                    melhor_v = (qx, qy)
+            if melhor_v is not None:
+                return round(melhor_v[0], 2), round(melhor_v[1], 2), None
+            return round(wx, 2), round(wy, 2), None
+
         def _snap_org_grupo(grp):
             return [
                 (
                     x, x["x"], x["y"], x["ang"], bool(x.get("alterado", False)),
                     list(x["seta_alvo"]) if isinstance(x.get("seta_alvo"), (list, tuple)) else None,
                     bool(x.get("empilhado", False)),
+                    bool(x.get("seta_manual", False)),
                 )
                 for x in grp
             ]
@@ -1949,6 +2030,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 x["ang"] = x["ang_orig"]
                 x["alterado"] = bool(x.get("novo", False))
                 x["seta_alvo"] = None
+                x["seta_manual"] = False
                 x["empilhado"] = False
             _redesenhar()
 
@@ -2454,13 +2536,31 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                         as_x, as_y = _w2s(sa[0], sa[1])
                         vx_a, vy_a = as_x - cs_x, as_y - cs_y
                         d_a = math.hypot(vx_a, vy_a)
+                        seta_ativa = pode_destacar_tx and (
+                            it["id"] == inv_org["hover_seta_id"]
+                            or it is inv_org["drag_seta_item"]
+                        )
                         if d_a >= 10.0:
                             rec = min(max(8.0, it["h"] * sc * 0.8), d_a * 0.45)
+                            cor_st = "#fbbf24" if seta_ativa else ("#f0abfc" if eh_hov else "#38bdf8")
                             cv.create_line(
                                 cs_x + (vx_a / d_a) * rec, cs_y + (vy_a / d_a) * rec, as_x, as_y,
-                                fill="#f0abfc" if eh_hov else "#38bdf8",
-                                width=1.4, arrow=tk.LAST, arrowshape=(8, 10, 3.5)
+                                fill=cor_st,
+                                width=2.0 if seta_ativa else 1.4,
+                                arrow=tk.LAST, arrowshape=(8, 10, 3.5)
                             )
+                        if pode_destacar_tx:
+                            if seta_ativa:
+                                cv.create_oval(
+                                    as_x - 5.5, as_y - 5.5, as_x + 5.5, as_y + 5.5,
+                                    fill="#fbbf24", outline="#ffffff", width=1.8
+                                )
+                            else:
+                                cor_alca = "#fbbf24" if it.get("seta_manual") else "#38bdf8"
+                                cv.create_oval(
+                                    as_x - 3.8, as_y - 3.8, as_x + 3.8, as_y + 3.8,
+                                    fill="#0f172a", outline=cor_alca, width=1.4
+                                )
 
                     if not desenhar_texto_tqs(
                         cv, it["x"], it["y"], it["h"], it["ang"], it["txt"], cor_t, _w2s, sc,
@@ -2495,6 +2595,14 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                                     sx, sy, text=tstr, fill=cor_t,
                                     font=("Consolas", -px_f), angle=tang, anchor="sw"
                                 )
+                # Destaque dourado no pilar-alvo enquanto arrasta a ponta de uma seta para reconectar
+                if pode_destacar_tx and inv_org["drag_seta_snap_pilar"] is not None:
+                    flat_sp = []
+                    for spx, spy in inv_org["drag_seta_snap_pilar"]:
+                        spx_s, spy_s = _w2s(spx, spy)
+                        flat_sp.extend((spx_s, spy_s))
+                    if len(flat_sp) >= 6:
+                        cv.create_polygon(flat_sp, fill="", outline="#fbbf24", width=2.8)
             elif textos_bg and cats_on:
                 for item_t in textos_bg:
                     tx, ty, th, tang, tstr, tcat = item_t[0], item_t[1], item_t[2], item_t[3], item_t[4], item_t[5]
@@ -3010,23 +3118,32 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             return [round(cx0, 2), round(cy0, 2)]
 
         def _on_org_move(ev, cv_alvo, eh_canvas_dir=False):
-            if inv_org["drag_item"] is not None or cam["pan_ativo"]:
+            if inv_org["drag_item"] is not None or inv_org["drag_seta_item"] is not None or cam["pan_ativo"]:
                 return
             if not _org_interativo_ativo(eh_canvas_dir):
-                if inv_org["hover_id"] is not None:
+                if inv_org["hover_id"] is not None or inv_org["hover_seta_id"] is not None:
                     inv_org["hover_id"] = None
+                    inv_org["hover_seta_id"] = None
                     _redesenhar()
                 cv_alvo.configure(cursor="fleur" if estado["modo"] == "inverter_organizar" else "crosshair")
                 return
-            it = _achar_item_org_sob_mouse(ev.x, ev.y)
-            novo_id = it["id"] if it is not None else None
             ferr = "mover" if estado["modo"] != "inverter_organizar" else inv_org["ferramenta"]
-            if it is not None:
-                cv_alvo.configure(cursor="fleur" if ferr == "mover" else "hand2")
+            it_seta = _achar_ponta_seta_sob_mouse(ev.x, ev.y) if ferr == "mover" else None
+            if it_seta is not None:
+                novo_sid = it_seta["id"]
+                novo_id = it_seta["id"]
+                cv_alvo.configure(cursor="hand2")
             else:
-                cv_alvo.configure(cursor="crosshair")
-            if novo_id != inv_org["hover_id"]:
+                novo_sid = None
+                it = _achar_item_org_sob_mouse(ev.x, ev.y)
+                novo_id = it["id"] if it is not None else None
+                if it is not None:
+                    cv_alvo.configure(cursor="fleur" if ferr == "mover" else "hand2")
+                else:
+                    cv_alvo.configure(cursor="crosshair")
+            if novo_id != inv_org["hover_id"] or novo_sid != inv_org["hover_seta_id"]:
                 inv_org["hover_id"] = novo_id
+                inv_org["hover_seta_id"] = novo_sid
                 _redesenhar()
 
         def _on_org_down(ev, eh_canvas_dir=False):
@@ -3035,11 +3152,21 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             if not _org_interativo_ativo(eh_canvas_dir):
                 _on_pan_down(ev)
                 return
+            ferr = "mover" if estado["modo"] != "inverter_organizar" else inv_org["ferramenta"]
+            if ferr == "mover":
+                it_seta = _achar_ponta_seta_sob_mouse(ev.x, ev.y)
+                if it_seta is not None:
+                    inv_org["drag_seta_item"] = it_seta
+                    inv_org["drag_seta_snap_pilar"] = None
+                    inv_org["drag_snap"] = _snap_org_grupo([it_seta])
+                    inv_org["drag_moved"] = False
+                    inv_org["drag_sx"] = ev.x
+                    inv_org["drag_sy"] = ev.y
+                    return
             it = _achar_item_org_sob_mouse(ev.x, ev.y)
             if it is None:
                 _on_pan_down(ev)
                 return
-            ferr = "mover" if estado["modo"] != "inverter_organizar" else inv_org["ferramenta"]
             if ferr == "trocar_lado":
                 _org_trocar_lado_viga(it)
                 return
@@ -3069,6 +3196,20 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             if cam["pan_ativo"]:
                 _on_pan_drag(ev)
                 return
+            # Arrastando a ponta da seta para trocar o pilar/alvo ao qual o texto aponta
+            it_s = inv_org["drag_seta_item"]
+            if it_s is not None:
+                if not inv_org["drag_moved"] and math.hypot(ev.x - inv_org["drag_sx"], ev.y - inv_org["drag_sy"]) >= 2.0:
+                    inv_org["drag_moved"] = True
+                if inv_org["drag_moved"]:
+                    wx, wy = _s2w(ev.x, ev.y)
+                    nx_s, ny_s, snap_pts = _snappar_ponta_seta_mundo(wx, wy)
+                    it_s["seta_alvo"] = [nx_s, ny_s]
+                    it_s["seta_manual"] = True
+                    it_s["alterado"] = True
+                    inv_org["drag_seta_snap_pilar"] = snap_pts
+                    _redesenhar()
+                return
             it = inv_org["drag_item"]
             if it is None:
                 return
@@ -3082,21 +3223,32 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     x["x"] = round(x["_ox"] + dwx, 2)
                     x["y"] = round(x["_oy"] + dwy, 2)
                     x["alterado"] = True
-                    if x is not it:
+                    if x is not it and not x.get("seta_manual"):
                         x["seta_alvo"] = None
-                # Seta oficial automatica quando arrasta longe da origem (>= 28 cm)
-                anc = _org_ancora_seta(it)
-                obb_it = _org_obb(it, folga=0.0)
-                dist_anc = math.hypot(obb_it[0] - anc[0], obb_it[1] - anc[1])
-                if dist_anc >= 28.0:
-                    it["seta_alvo"] = anc
-                elif dist_anc < 24.0:
-                    it["seta_alvo"] = None
+                # Se a ponta da seta ja foi conectada manualmente a um pilar/alvo, mantem fixa la;
+                # caso contrario calcula seta oficial automatica quando arrasta longe da origem (>= 28 cm)
+                if not it.get("seta_manual"):
+                    anc = _org_ancora_seta(it)
+                    obb_it = _org_obb(it, folga=0.0)
+                    dist_anc = math.hypot(obb_it[0] - anc[0], obb_it[1] - anc[1])
+                    if dist_anc >= 28.0:
+                        it["seta_alvo"] = anc
+                    elif dist_anc < 24.0:
+                        it["seta_alvo"] = None
                 _redesenhar()
 
         def _on_org_up(ev):
             if cam["pan_ativo"]:
                 _on_pan_up(ev)
+                return
+            if inv_org["drag_seta_item"] is not None:
+                if inv_org["drag_moved"] and inv_org["drag_snap"]:
+                    undo_stack.append({"tipo": "org_snap", "itens": inv_org["drag_snap"]})
+                inv_org["drag_seta_item"] = None
+                inv_org["drag_seta_snap_pilar"] = None
+                inv_org["drag_snap"] = []
+                inv_org["drag_moved"] = False
+                _redesenhar()
                 return
             if inv_org["drag_item"] is not None:
                 if inv_org["drag_moved"] and inv_org["drag_snap"]:
@@ -3824,14 +3976,27 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     ci["tx_off_x"] = tox
                     ci["tx_off_y"] = toy
                     ci["txt_movido"] = tmov
-            elif tp == "org_snap":
-                for xi, ox, oy, oang, oalt, oseta, oemp in acao["itens"]:
+                for row_o in (acao.get("org_itens") or []):
+                    xi, ox, oy, oang, oalt, oseta, oemp = row_o[:7]
+                    osman = row_o[7] if len(row_o) > 7 else False
                     xi["x"] = ox
                     xi["y"] = oy
                     xi["ang"] = oang
                     xi["alterado"] = oalt
                     xi["seta_alvo"] = list(oseta) if isinstance(oseta, (list, tuple)) else None
                     xi["empilhado"] = oemp
+                    xi["seta_manual"] = osman
+            elif tp == "org_snap":
+                for row_o in acao["itens"]:
+                    xi, ox, oy, oang, oalt, oseta, oemp = row_o[:7]
+                    osman = row_o[7] if len(row_o) > 7 else False
+                    xi["x"] = ox
+                    xi["y"] = oy
+                    xi["ang"] = oang
+                    xi["alterado"] = oalt
+                    xi["seta_alvo"] = list(oseta) if isinstance(oseta, (list, tuple)) else None
+                    xi["empilhado"] = oemp
+                    xi["seta_manual"] = osman
             _redesenhar()
 
         def _restaurar_todas():
@@ -3842,7 +4007,10 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     x["ang"] = x["ang_v2"]
                     x["alterado"] = x["alt_v2"]
                     x["seta_alvo"] = list(x["seta_v2"]) if isinstance(x.get("seta_v2"), (list, tuple)) else None
+                    x["seta_manual"] = False
                     x["empilhado"] = False
+                inv_org["hover_id"] = None
+                inv_org["hover_seta_id"] = None
                 undo_stack.clear()
                 _redesenhar()
                 return
@@ -3866,7 +4034,10 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 x["ang"] = x["ang_orig"]
                 x["alterado"] = False
                 x["seta_alvo"] = None
+                x["seta_manual"] = False
                 x["empilhado"] = False
+            inv_org["hover_id"] = None
+            inv_org["hover_seta_id"] = None
             undo_stack.clear()
             _redesenhar()
 
@@ -4074,23 +4245,47 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 achou = False
 
                 if cat_g == "P":
-                    # Trava absoluta de pilares: maximo 2.0 cm da posicao original do TQS!
-                    for d_cm in (1.0, 2.0):
-                        for dx_u, dy_u in dirs_8:
-                            dx, dy = dx_u * d_cm, dy_u * d_cm
-                            if any(
-                                math.hypot((x["x"] + dx) - x["x_orig"], (x["y"] + dy) - x["y_orig"]) > 2.01
-                                for x in grp
-                            ):
-                                continue
-                            cand = [(x, x["x"] + dx, x["y"] + dy, x["ang"]) for x in grp]
-                            ok, oc, ojc = _grupo_livre_em(cand, ids_g)
-                            if ok:
-                                _aplicar_pos(cand, oc, ojc)
-                                achou = True
+                    pode_mv_pil = bool(var_sob_mover_pilar.get())
+                    if not pode_mv_pil:
+                        # Trava padrao de pilares: maximo 2.0 cm da posicao original do TQS!
+                        for d_cm in (1.0, 2.0):
+                            for dx_u, dy_u in dirs_8:
+                                dx, dy = dx_u * d_cm, dy_u * d_cm
+                                if any(
+                                    math.hypot((x["x"] + dx) - x["x_orig"], (x["y"] + dy) - x["y_orig"]) > 2.01
+                                    for x in grp
+                                ):
+                                    continue
+                                cand = [(x, x["x"] + dx, x["y"] + dy, x["ang"]) for x in grp]
+                                ok, oc, ojc = _grupo_livre_em(cand, ids_g)
+                                if ok:
+                                    _aplicar_pos(cand, oc, ojc)
+                                    achou = True
+                                    break
+                            if achou:
                                 break
-                        if achou:
-                            break
+                    else:
+                        # Opcao "Pode mover pilar?" ativa: libera busca ao redor do pilar e cria seta oficial se afastar >= 28 cm
+                        for d_cm in (4.0, 8.0, 12.0, 16.0, 22.0, 28.0, 36.0, 46.0, 58.0, 72.0):
+                            for dx_u, dy_u in dirs_16:
+                                dx, dy = dx_u * d_cm, dy_u * d_cm
+                                cand = [(x, x["x"] + dx, x["y"] + dy, x["ang"]) for x in grp]
+                                ok, oc, ojc = _grupo_livre_em(cand, ids_g)
+                                if ok:
+                                    _aplicar_pos(cand, oc, ojc)
+                                    it_p0 = grp[0]
+                                    if not it_p0.get("seta_manual"):
+                                        anc_p = _org_ancora_seta(it_p0)
+                                        obb_p = _org_obb(it_p0, folga=0.0)
+                                        if math.hypot(obb_p[0] - anc_p[0], obb_p[1] - anc_p[1]) >= 28.0:
+                                            it_p0["seta_alvo"] = anc_p
+                                            for x_o in grp[1:]:
+                                                if not x_o.get("seta_manual"):
+                                                    x_o["seta_alvo"] = None
+                                    achou = True
+                                    break
+                            if achou:
+                                break
                 elif cat_g == "V":
                     vf = None
                     for x in grp:
@@ -4402,8 +4597,101 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                         resolvidas += 1
                         break
 
+            # Fase 3 (opcional): Se "Pode mover pilar?" estiver ativo, tenta mover blocos de pilares
+            # que ainda estejam colidindo com cotas (ou entre si em conflito proximo), criando seta oficial se longe!
+            snap_org_pil = []
+            if bool(var_sob_mover_pilar.get()) and lista_tx_res and ("P" in cats_on):
+                dirs_p16 = [
+                    (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+                    (0.707, 0.707), (-0.707, 0.707), (0.707, -0.707), (-0.707, -0.707),
+                    (0.924, 0.383), (-0.924, 0.383), (0.924, -0.383), (-0.924, -0.383),
+                    (0.383, 0.924), (-0.383, 0.924), (0.383, -0.924), (-0.383, -0.924),
+                ]
+                pil_blocos = []
+                vistos_pb = set()
+                for xp in lista_tx_res:
+                    if xp.get("cat") != "P":
+                        continue
+                    gk = xp.get("grupo") or ("__solo_%d" % xp["id"])
+                    if gk in vistos_pb:
+                        continue
+                    vistos_pb.add(gk)
+                    pil_blocos.append([x for x in lista_tx_res if (x.get("grupo") or ("__solo_%d" % x["id"])) == gk])
+
+                def _pil_obb_em(xi, px, py):
+                    wt_p, _ = medir_texto_tqs(xi["txt"], xi["h"])
+                    wt_p = max(xi["h"] * 0.5, wt_p)
+                    rad_p = math.radians(xi["ang"])
+                    ux_p, uy_p = math.cos(rad_p), math.sin(rad_p)
+                    vx_p, vy_p = -uy_p, ux_p
+                    cx_p = px + 0.5 * wt_p * ux_p + 0.5 * xi["h"] * vx_p
+                    cy_p = py + 0.5 * wt_p * uy_p + 0.5 * xi["h"] * vy_p
+                    return _criar_obb(cx_p, cy_p, 0.5 * wt_p + 0.6, 0.5 * xi["h"] + 0.6, xi["ang"])
+
+                def _pil_bloco_colide_em(grp_p, dx_p, dy_p):
+                    ids_p = {x["id"] for x in grp_p}
+                    for xi in grp_p:
+                        o_p = _pil_obb_em(xi, xi["x"] + dx_p, xi["y"] + dy_p)
+                        for it_c in itens:
+                            if _obb_colide_obb(o_p, it_c[11]) or _seg_colide_obb(it_c[1], it_c[2], it_c[3], it_c[4], it_c[5], o_p):
+                                return True
+                        for outro in lista_tx_res:
+                            if outro["id"] in ids_p or outro.get("cat") not in cats_on:
+                                continue
+                            if _obb_colide_obb(o_p, _org_obb(outro, folga=0.4)):
+                                return True
+                        for pts_p, paabb_p, _pcx, _pcy in pilares_col:
+                            if _poly_colide_obb(pts_p, paabb_p, o_p):
+                                return True
+                        for vx1, vy1, vx2, vy2, vaabb in vigas_col:
+                            if _seg_colide_obb(vx1, vy1, vx2, vy2, vaabb, o_p):
+                                return True
+                    return False
+
+                for grp_p in pil_blocos:
+                    precisa_mv = False
+                    ids_p = {x["id"] for x in grp_p}
+                    for xi in grp_p:
+                        o0 = _org_obb(xi, folga=0.4)
+                        if chk_texto:
+                            if any(_obb_colide_obb(o0, it_c[11]) for it_c in itens):
+                                precisa_mv = True
+                                break
+                            if any(
+                                outro["id"] not in ids_p and outro.get("cat") in cats_on and _obb_colide_obb(o0, _org_obb(outro, folga=0.2))
+                                for outro in lista_tx_res
+                            ):
+                                precisa_mv = True
+                                break
+                    if not precisa_mv:
+                        continue
+                    for d_cm in (6.0, 12.0, 18.0, 24.0, 32.0, 42.0, 56.0, 72.0):
+                        achou_p = False
+                        for dx_u, dy_u in dirs_p16:
+                            dx_p, dy_p = dx_u * d_cm, dy_u * d_cm
+                            if not _pil_bloco_colide_em(grp_p, dx_p, dy_p):
+                                snap_org_pil.extend(_snap_org_grupo(grp_p))
+                                for xi in grp_p:
+                                    xi["x"] = round(xi["x"] + dx_p, 2)
+                                    xi["y"] = round(xi["y"] + dy_p, 2)
+                                    xi["alterado"] = True
+                                it_p0 = grp_p[0]
+                                if not it_p0.get("seta_manual"):
+                                    anc_p = _org_ancora_seta(it_p0)
+                                    obb_p = _org_obb(it_p0, folga=0.0)
+                                    if math.hypot(obb_p[0] - anc_p[0], obb_p[1] - anc_p[1]) >= 28.0:
+                                        it_p0["seta_alvo"] = anc_p
+                                        for xo in grp_p[1:]:
+                                            if not xo.get("seta_manual"):
+                                                xo["seta_alvo"] = None
+                                resolvidas += 1
+                                achou_p = True
+                                break
+                        if achou_p:
+                            break
+
             if resolvidas > 0:
-                undo_stack.append({"tipo": "batch_resolver", "itens": snap})
+                undo_stack.append({"tipo": "batch_resolver", "itens": snap, "org_itens": snap_org_pil})
                 _redesenhar()
                 lbl_hint.configure(
                     text="Resolver: %d sobreposição(ões) ajustada(s)  •  Ctrl+Z para desfazer" % resolvidas
@@ -4760,7 +5048,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         else:
             sec = "exterior"
         try:
-            from cotas.ajuda_cotas import abrir_ajuda_cotas
+            from cotas.visualizador.ajuda_cotas import abrir_ajuda_cotas
             abrir_ajuda_cotas(root, secao_inicial=sec)
         except Exception:
             pass

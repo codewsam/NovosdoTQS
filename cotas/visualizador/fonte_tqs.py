@@ -39,9 +39,9 @@ _CACHE_FONTE = {"carregada": False, "glyphs": None}
 def _localizar_fontein():
     """Localiza FONTEIN.DAT na instalacao ativa do TQS (qualquer unidade)."""
     candidatos = []
-    # Relativo a C:\TQSW\EXEC\PYTHON\cotas\fonte_tqs.py -> C:\TQSW\SUPORTE\NGE\FONTEIN.DAT
+    # Relativo a C:\TQSW\EXEC\PYTHON\cotas\visualizador\fonte_tqs.py -> C:\TQSW\SUPORTE\NGE\FONTEIN.DAT
     here = os.path.dirname(os.path.abspath(__file__))
-    tqs_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    tqs_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
     candidatos.append(os.path.join(tqs_root, "SUPORTE", "NGE", "FONTEIN.DAT"))
     candidatos.append(r"C:\TQSW\SUPORTE\NGE\FONTEIN.DAT")
     candidatos.append(r"D:\TQSW\SUPORTE\NGE\FONTEIN.DAT")

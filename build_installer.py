@@ -91,23 +91,20 @@ try:
             shutil.copyfile(src, dst)
             print(f'Copied {arq} to arquivos_plugin')
 
-    # 2.5 Copiar pacote modular cotas/ para arquivos_plugin/cotas/
+    # 2.5 Copiar pacote modular cotas/ (incluindo subpacote visualizador/ e ajuda_imgs/) para arquivos_plugin/cotas/
     cotas_src_dir = os.path.join(src_tqs_dir, 'cotas')
     cotas_dst_dir = os.path.join(tmp_dir, 'arquivos_plugin', 'cotas')
     if os.path.isdir(cotas_src_dir):
-        os.makedirs(cotas_dst_dir, exist_ok=True)
-        for fn in sorted(os.listdir(cotas_src_dir)):
-            if fn.endswith('.py'):
-                shutil.copyfile(os.path.join(cotas_src_dir, fn), os.path.join(cotas_dst_dir, fn))
-                print(f'Copied cotas/{fn} to arquivos_plugin/cotas')
-        ajuda_imgs_src = os.path.join(cotas_src_dir, 'ajuda_imgs')
-        ajuda_imgs_dst = os.path.join(cotas_dst_dir, 'ajuda_imgs')
-        if os.path.isdir(ajuda_imgs_src):
-            os.makedirs(ajuda_imgs_dst, exist_ok=True)
-            for fn in sorted(os.listdir(ajuda_imgs_src)):
-                if fn.lower().endswith(('.png', '.jpg', '.jpeg')):
-                    shutil.copyfile(os.path.join(ajuda_imgs_src, fn), os.path.join(ajuda_imgs_dst, fn))
-                    print(f'Copied cotas/ajuda_imgs/{fn} to arquivos_plugin/cotas/ajuda_imgs')
+        for cur_root, cur_dirs, cur_files in os.walk(cotas_src_dir):
+            cur_dirs[:] = [d for d in sorted(cur_dirs) if d != '__pycache__']
+            rel_sub = os.path.relpath(cur_root, cotas_src_dir)
+            dst_sub = cotas_dst_dir if rel_sub == '.' else os.path.join(cotas_dst_dir, rel_sub)
+            os.makedirs(dst_sub, exist_ok=True)
+            for fn in sorted(cur_files):
+                if fn.lower().endswith(('.py', '.png', '.jpg', '.jpeg')):
+                    shutil.copyfile(os.path.join(cur_root, fn), os.path.join(dst_sub, fn))
+                    rel_lbl = fn if rel_sub == '.' else (rel_sub.replace('\\', '/') + '/' + fn)
+                    print(f'Copied cotas/{rel_lbl} to arquivos_plugin/cotas')
 
     # 3. Criar o novo instalar.ps1
     ps1_lines = [
@@ -629,6 +626,9 @@ ITENS INCLUÍDOS:
     # 7. Sincronizar tambem a pasta descompactada no Desktop, se existir
     desktop_folder = r'C:\Users\G3B\Desktop\instalador'
     if os.path.exists(desktop_folder):
+        desktop_cotas = os.path.join(desktop_folder, 'arquivos_plugin', 'cotas')
+        if os.path.isdir(desktop_cotas):
+            shutil.rmtree(desktop_cotas, ignore_errors=True)
         for root, dirs, files in os.walk(tmp_dir):
             rel = os.path.relpath(root, tmp_dir)
             target_dir = os.path.join(desktop_folder, rel)

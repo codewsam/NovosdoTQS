@@ -8,9 +8,10 @@ com imagens interativas: clique nos baloes numerados para ver cada funcao.
 import os
 import tkinter as tk
 
-_DIR_COTAS = os.path.dirname(os.path.abspath(__file__))
+_DIR_VIS = os.path.dirname(os.path.abspath(__file__))
+_DIR_COTAS = os.path.dirname(_DIR_VIS)
 _DIR_RAIZ = os.path.dirname(_DIR_COTAS)
-_DIR_IMGS = os.path.join(_DIR_COTAS, "ajuda_imgs")
+_DIR_IMGS = os.path.join(_DIR_VIS, "ajuda_imgs")
 
 
 GRUPOS_AJUDA = [

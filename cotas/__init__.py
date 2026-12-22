@@ -15,7 +15,13 @@ from . import (
     modo_detalhes,
     modo_corte,
     modo_perimetro,
+    visualizador,
+)
+from .visualizador import (
+    fonte_tqs,
+    organizar_v2,
     preview_engine,
+    ajuda_cotas,
     dialogo_ui,
 )
 
@@ -33,7 +39,7 @@ def recarregar_submodulos():
         modo_detalhes,
         modo_corte,
         modo_perimetro,
-        preview_engine,
-        dialogo_ui,
     ):
         importlib.reload(mod)
+    visualizador.recarregar_submodulos()
+    importlib.reload(visualizador)

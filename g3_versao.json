@@ -1,6 +1,6 @@
 {
-  "versao": "2026.12.22.0940",
-  "data": "22/12/2026 09:40",
+  "versao": "2026.12.22.1101",
+  "data": "22/12/2026 11:01",
   "novidades": [
     "Fôrmas em lote: novo botão 'Rodar em mais de um FOR' acima do Executar para escolher pavimentos e ferramentas/cortes do edifício de uma só vez (com backup automático opcional).",
     "Cortes (Fôrmas): nova aba Cortes com Ações de Corte, Apenas Pintar e Apenas Cotar (espelhamento vertical, pintura cinza N89, textos N216, $COTAZ pelo .DAT e cotas verticais N221).",

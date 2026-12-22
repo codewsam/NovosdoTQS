@@ -28,7 +28,7 @@ except Exception:
     TQSUtil = None
 
 from .fonte_tqs import medir_texto_tqs
-from .tqs_dim import desenhar_seta_cota_oficial
+from ..tqs_dim import desenhar_seta_cota_oficial
 
 MAX_DESLOC_PILAR_V2 = 2.0  # Trava rigida pedida pelo usuario: pilares nunca andam > 2 cm
 

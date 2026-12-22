@@ -18,7 +18,7 @@ except Exception:
     TQSDwg = None
 
 from .arredondar import aplicar_arredondamento_cotas, arredondar_valor_cota, formatar_valor_cota
-from .fonte_tqs import medir_texto_tqs
+from .visualizador.fonte_tqs import medir_texto_tqs
 from .tqs_dim import (
     coletar_cotas_existentes,
     cotar_cadeia_horizontal,
@@ -353,13 +353,13 @@ def calcular_cotas_interno_automatico(pilares_polys, vigas_segs, textos_bg=None,
             bar_segs = []
             for ax, ay, bx, by in todos_segs_estrut:
                 comp = math.hypot(bx - ax, by - ay)
-                if comp < 8.0:
+                if comp < 5.0:
                     continue
                 ua, va = ax * ux + ay * uy, ax * vx + ay * vy
                 ub, vb = bx * ux + by * uy, bx * vx + by * vy
                 du, dv = ub - ua, vb - va
                 cos_r = abs(du) / comp
-                if cos_r <= 0.14 and abs(dv) >= 8.0:
+                if (cos_r <= 0.14 and abs(dv) >= 6.0) or (comp < 25.0 and cos_r <= 0.42 and abs(dv) >= 4.0):
                     perp_segs.append((min(va, vb), max(va, vb), ua, va, ub, vb))
                 elif abs(dv) / comp <= 0.14 and abs(du) >= 20.0:
                     par_segs.append((0.5 * (va + vb), min(ua, ub), max(ua, ub)))
@@ -438,7 +438,7 @@ def calcular_cotas_interno_automatico(pilares_polys, vigas_segs, textos_bg=None,
                         _, pid_m = _cell_info((0.5 * (ua + ub)) * ux + v_scan * vx, (0.5 * (ua + ub)) * uy + v_scan * vy)
                         pid_use = pid_m if pid_m >= 0 else next(iter(pids_hit))
                         cur.append(("vao", ua, ub, pid_use))
-                    elif (not pids_hit) and 8.0 <= span <= 45.0:
+                    elif (not pids_hit) and 6.0 <= span <= 55.0:
                         cur.append(("viga", ua, ub, -1))
                     else:
                         if cur:
@@ -447,11 +447,21 @@ def calcular_cotas_interno_automatico(pilares_polys, vigas_segs, textos_bg=None,
                 if cur:
                     runs.append(cur)
 
+                def _eh_perimetro_externo(u_borda, dir_s):
+                    for d_chk in (6.0, 12.0):
+                        u_t = u_borda + dir_s * d_chk
+                        g_t, _ = _cell_info(u_t * ux + v_scan * vx, u_t * uy + v_scan * vy)
+                        if g_t == 2:
+                            return True
+                    return False
+
                 clean_runs = []
                 for r in runs:
-                    while r and r[0][0] == "viga":
+                    # Mantem espessura de viga de perimetro nas pontas (quando ha exterior logo apos a face),
+                    # descartando apenas pontas de viga soltas no meio de pilares/solidos internos
+                    while r and r[0][0] == "viga" and not _eh_perimetro_externo(r[0][1], -1.0):
                         r.pop(0)
-                    while r and r[-1][0] == "viga":
+                    while r and r[-1][0] == "viga" and not _eh_perimetro_externo(r[-1][2], 1.0):
                         r.pop()
                     if any(x[0] == "vao" for x in r):
                         clean_runs.append(r)
@@ -490,18 +500,34 @@ def calcular_cotas_interno_automatico(pilares_polys, vigas_segs, textos_bg=None,
                     runs_uteis = []
                     novos = set()
                     for r in runs:
-                        # Apara pontas ja cotadas (mantendo pontes internas continuas)
+                        # Apara pontas ja cotadas (mantendo pontes internas e vigas de perimetro nas pontas nao cotadas)
                         rr = list(r)
-                        while rr and (
-                            rr[0][0] == "viga"
-                            or (rr[0][0] == "vao" and (rr[0][3], round(rr[0][1] / 6.0), round(rr[0][2] / 6.0)) in covered_vaos)
-                        ):
-                            rr.pop(0)
-                        while rr and (
-                            rr[-1][0] == "viga"
-                            or (rr[-1][0] == "vao" and (rr[-1][3], round(rr[-1][1] / 6.0), round(rr[-1][2] / 6.0)) in covered_vaos)
-                        ):
-                            rr.pop()
+                        while rr:
+                            if rr[0][0] == "vao" and (rr[0][3], round(rr[0][1] / 6.0), round(rr[0][2] / 6.0)) in covered_vaos:
+                                rr.pop(0)
+                                while rr and rr[0][0] == "viga":
+                                    rr.pop(0)
+                            elif rr[0][0] == "viga":
+                                idx_v = next((k for k, xr in enumerate(rr) if xr[0] == "vao"), -1)
+                                if idx_v >= 0 and (rr[idx_v][3], round(rr[idx_v][1] / 6.0), round(rr[idx_v][2] / 6.0)) in covered_vaos:
+                                    rr.pop(0)
+                                else:
+                                    break
+                            else:
+                                break
+                        while rr:
+                            if rr[-1][0] == "vao" and (rr[-1][3], round(rr[-1][1] / 6.0), round(rr[-1][2] / 6.0)) in covered_vaos:
+                                rr.pop()
+                                while rr and rr[-1][0] == "viga":
+                                    rr.pop()
+                            elif rr[-1][0] == "viga":
+                                idx_v = next((k for k in range(len(rr) - 1, -1, -1) if rr[k][0] == "vao"), -1)
+                                if idx_v >= 0 and (rr[idx_v][3], round(rr[idx_v][1] / 6.0), round(rr[idx_v][2] / 6.0)) in covered_vaos:
+                                    rr.pop()
+                                else:
+                                    break
+                            else:
+                                break
                         if not rr:
                             continue
                         n_r = {x[3] for x in rr if x[0] == "vao" and x[3] in uncovered}
@@ -1448,17 +1474,47 @@ def cotar_interno(self, arredondar_valores=True):
         x_min_cap = grupo[0]["c"][0]
         x_max_cap = grupo[-1]["c"][2]
 
-        esq_vigas = [x for (x, y0, y1) in segs_vert if y0 <= y_chain <= y1 and x < x_min_cap - 5.0]
-        dir_vigas = [x for (x, y0, y1) in segs_vert if y0 <= y_chain <= y1 and x > x_max_cap + 5.0]
+        # Coleta TODAS as faces verticais de vigas que cruzam y_chain (perimetro + vigas/juntas internas)
+        vx_raw = sorted(x for (x, y0, y1) in segs_vert if y0 - 1.5 <= y_chain <= y1 + 1.5)
+        vx_u = []
+        for xv in vx_raw:
+            if not vx_u or xv - vx_u[-1] >= 1.8:
+                vx_u.append(xv)
+
+        esq_vigas = [x for x in vx_u if x < x_min_cap - 5.0]
+        dir_vigas = [x for x in vx_u if x > x_max_cap + 5.0]
 
         pts_chain_h = []
         if esq_vigas:
-            pts_chain_h.append(max(esq_vigas))
+            # Inclui face interna da viga de perimetro esquerda + faces externas/juntas adjacentes (2..55 cm)
+            ext_e = [esq_vigas[-1]]
+            for k_e in range(len(esq_vigas) - 2, max(-1, len(esq_vigas) - 5), -1):
+                if 2.0 <= (ext_e[-1] - esq_vigas[k_e]) <= 55.0:
+                    ext_e.append(esq_vigas[k_e])
+                else:
+                    break
+            pts_chain_h.extend(reversed(ext_e))
         for d in grupo:
             pts_chain_h.append(d["c"][0])
             pts_chain_h.append(d["c"][2])
         if dir_vigas:
-            pts_chain_h.append(min(dir_vigas))
+            # Inclui face interna da viga de perimetro direita + faces externas/juntas adjacentes (2..55 cm)
+            ext_d = [dir_vigas[0]]
+            for k_d in range(1, min(len(dir_vigas), 4)):
+                if 2.0 <= (dir_vigas[k_d] - ext_d[-1]) <= 55.0:
+                    ext_d.append(dir_vigas[k_d])
+                else:
+                    break
+            pts_chain_h.extend(ext_d)
+
+        # Tambem inclui todas as faces de vigas/juntas internas atravessadas pela cadeia horizontal
+        if len(pts_chain_h) >= 2:
+            x_ini_c, x_fim_c = min(pts_chain_h), max(pts_chain_h)
+            for xv in vx_u:
+                if x_ini_c + 2.0 < xv < x_fim_c - 2.0:
+                    if not any(abs(xv - xp) < 2.0 for xp in pts_chain_h):
+                        pts_chain_h.append(xv)
+            pts_chain_h.sort()
 
         total_criadas += cotar_cadeia_horizontal(
             self.dwg, pts_chain_h, y_chain, y_chain,
@@ -1503,17 +1559,45 @@ def cotar_interno(self, arredondar_valores=True):
         y_min_cap = grupo[0]["c"][1]
         y_max_cap = grupo[-1]["c"][3]
 
-        inf_vigas = [y for (y, x0, x1) in segs_horiz if x0 <= x_chain <= x1 and y < y_min_cap - 5.0]
-        sup_vigas = [y for (y, x0, x1) in segs_horiz if x0 <= x_chain <= x1 and y > y_max_cap + 5.0]
+        # Coleta TODAS as faces horizontais de vigas que cruzam x_chain (perimetro + vigas/juntas internas)
+        hy_raw = sorted(y for (y, x0, x1) in segs_horiz if x0 - 1.5 <= x_chain <= x1 + 1.5)
+        hy_u = []
+        for yv in hy_raw:
+            if not hy_u or yv - hy_u[-1] >= 1.8:
+                hy_u.append(yv)
+
+        inf_vigas = [y for y in hy_u if y < y_min_cap - 5.0]
+        sup_vigas = [y for y in hy_u if y > y_max_cap + 5.0]
 
         pts_chain_v = []
         if inf_vigas:
-            pts_chain_v.append(max(inf_vigas))
+            ext_i = [inf_vigas[-1]]
+            for k_i in range(len(inf_vigas) - 2, max(-1, len(inf_vigas) - 5), -1):
+                if 2.0 <= (ext_i[-1] - inf_vigas[k_i]) <= 55.0:
+                    ext_i.append(inf_vigas[k_i])
+                else:
+                    break
+            pts_chain_v.extend(reversed(ext_i))
         for d in grupo:
             pts_chain_v.append(d["c"][1])
             pts_chain_v.append(d["c"][3])
         if sup_vigas:
-            pts_chain_v.append(min(sup_vigas))
+            ext_s = [sup_vigas[0]]
+            for k_s in range(1, min(len(sup_vigas), 4)):
+                if 2.0 <= (sup_vigas[k_s] - ext_s[-1]) <= 55.0:
+                    ext_s.append(sup_vigas[k_s])
+                else:
+                    break
+            pts_chain_v.extend(ext_s)
+
+        # Tambem inclui todas as faces de vigas/juntas internas atravessadas pela cadeia vertical
+        if len(pts_chain_v) >= 2:
+            y_ini_c, y_fim_c = min(pts_chain_v), max(pts_chain_v)
+            for yv in hy_u:
+                if y_ini_c + 2.0 < yv < y_fim_c - 2.0:
+                    if not any(abs(yv - yp) < 2.0 for yp in pts_chain_v):
+                        pts_chain_v.append(yv)
+            pts_chain_v.sort()
 
         total_criadas += cotar_cadeia_vertical(
             self.dwg, pts_chain_v, x_chain, x_chain,
