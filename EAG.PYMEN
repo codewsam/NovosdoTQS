@@ -1,0 +1,125 @@
+//-----------------------------------------------------------------------------
+//      EAG.PYMEN
+//      Menu Python de edicao grafica carregado em todos os editores graficos
+//-----------------------------------------------------------------------------
+
+[PYTHON]
+MEUPLUGIN.py
+armacao_escada.py
+Formas.py
+painel_lateral.py
+linha_de_corte.py
+inversoes.py
+corrigir_vazios.py
+mudanca_secao_pilares.py
+pilares_poligonais.py
+detalhe_eixo_pilar.py
+tabelas_formas.py
+g3_undo.py
+cotas_helper.py
+anti_sobreposicao.py
+organizar.py
+Laje_Horizontal.py
+Laje_Vertical.py
+Capitel.py
+Furos.py
+Puncao.py
+locacao_arranque.py
+acoes_corte.py
+lote_formas.py
+montar_prancha.py
+atualizar_plugins.py
+como_usar.py
+
+//-----------------------------------------------------------------------------
+//      Comandos chamados pelo editor
+//-----------------------------------------------------------------------------
+[CMD]
+ID_CMD_DESENHAR_ESCADA,MEUPLUGIN.py,meucmd
+Desenhar Escada
+
+ID_CMD_ARMAR_ESCADA,armacao_escada.py,meucmd
+Armar Escada
+
+ID_CMD_FORMAS,Formas.py,meucmd
+Formas
+
+ID_CMD_PAINEL_LATERAL,painel_lateral.py,cmd_toggle_painel_lateral
+Painel Lateral (Ativar/Desativar)
+
+ID_CMD_LINHA_CORTE,Formas.py,cmd_linha_de_corte
+Linha de Corte
+
+ID_CMD_INVERSOES,Formas.py,cmd_inversoes
+Inversoes
+
+ID_CMD_CRIAR_COTAS,cotas_helper.py,cmd_criar_cotas
+Criar Cotas
+
+ID_CMD_ARREDONDAR_COTAS,cotas_helper.py,cmd_arredondar_cotas
+Arredondar Valor Cota
+
+ID_CMD_CORRIGIR_VAZIOS,Formas.py,cmd_corrigir_vazios
+Corrigir Vazio e Indicador de Laje
+
+ID_CMD_CORRIGIR_SOBREPOSICAO,Formas.py,cmd_organizar
+Organizar
+
+ID_CMD_ORGANIZAR_PILAR,Formas.py,cmd_organizar_pilar
+Pilar
+
+ID_CMD_INVERTER_E_ORGANIZAR,Formas.py,cmd_inverter_e_organizar
+Inverter e Organizar
+
+ID_CMD_DETALHE_MUDANCA_PILAR,Formas.py,cmd_detalhe_mudanca_secao_pilares
+Detalhe Mudanca de Secao Pilares
+
+ID_CMD_PILARES_POLIGONAIS,Formas.py,cmd_detalhe_pilares_poligonais
+Pilares Poligonais
+
+ID_CMD_ARMAR_LAJE_H,Laje_Horizontal.py,meucmd
+Armar Laje (Horizontal)
+
+ID_CMD_ARMAR_LAJE_V,Laje_Vertical.py,meucmd
+Armar Laje (Vertical)
+
+ID_CMD_CAPITEL,Capitel.py,meucmd
+Armar Capitel
+
+ID_CMD_FUROS,Furos.py,meucmd
+Armar Furos
+
+ID_CMD_COPIAR_PILAR,Puncao.py,cmd_copiar_pilar
+Copiar Pilar da Planta
+
+ID_CMD_PUNCAO,Puncao.py,meucmd
+Transportar / Colar Pilar
+
+ID_CMD_LOCACAO_ARRANQUE,locacao_arranque.py,meucmd
+Locacao de Arranque
+
+ID_CMD_ACOES_CORTE,acoes_corte.py,meucmd
+Acoes de Corte
+
+ID_CMD_LOTE_FORMAS,lote_formas.py,meucmd
+Rodar em mais de um FOR
+
+ID_CMD_MONTAR_PRANCHA,montar_prancha.py,meucmd
+Montar Prancha
+
+ID_CMD_ATUALIZAR_PLUGINS,atualizar_plugins.py,meucmd
+Atualizar Plugins
+
+ID_CMD_COMO_USAR,como_usar.py,meucmd
+Como Usar
+
+//-----------------------------------------------------------------------------
+//      Menu que aparecera nos Editores Graficos do TQS
+//-----------------------------------------------------------------------------
+[MENU]
+SUBMENU,G3 Plugins
+    MENUITEM,ID_CMD_PAINEL_LATERAL,&Painel Lateral (Ativar/Desativar)
+    MENUITEM,ID_CMD_ATUALIZAR_PLUGINS,&Atualizar Plugins
+    SEPARADOR
+    MENUITEM,ID_CMD_COMO_USAR,&Como Usar
+FIMSUBMENU

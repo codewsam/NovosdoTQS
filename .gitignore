@@ -1,0 +1,34 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Pastas internas de agentes/ferramentas
+.agents/
+.gemini/
+.FullName/
+
+# Arquivos binarios / temporarios / desenhos TQS
+*.dwg
+*.DWG
+*.bak
+*.BAK
+*.log
+*.tmp
+*.zip
+*.whl
+Programacao_TQS_Python.pdf
+
+# Arquivos nativos de exemplo do TQS
+TST*.PY
+EAGFOR.PY
+EAGFOR.PYMEN
+EAGPpy.py
+
+# Scripts/arquivos temporarios locais
+testedat.py
+ultimo_pilar_copiado.json
+prompt.md
+create_word_doc.py
+generate_map_image.py
+generate_simplified_map.py
