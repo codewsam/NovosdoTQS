@@ -107,6 +107,9 @@ Rodar em mais de um FOR
 ID_CMD_MONTAR_PRANCHA,montar_prancha.py,meucmd
 Montar Prancha
 
+ID_CMD_MOLDURA_FOLHA,montar_prancha.py,cmd_moldura_conferencia
+Ver Tamanho na Folha
+
 ID_CMD_ATUALIZAR_PLUGINS,atualizar_plugins.py,meucmd
 Atualizar Plugins
 

@@ -53,6 +53,7 @@ _MAPA_COMANDOS_DIRETO = {
     "desfazer ultimo": ("g3_undo", "desfazer_ultimo"),
     "arredondar valor cota": ("cotas_helper", "cmd_arredondar_cotas"),
     "montar prancha": ("montar_prancha", "meucmd"),
+    "ver tamanho na folha": ("montar_prancha", "cmd_moldura_conferencia"),
     "como usar": ("como_usar", "meucmd"),
 }
 
@@ -898,7 +899,7 @@ def executar_daemon(hwnd_inicial=0, modo_preview=False):
         ("Armação de Laje", "Horizontal, vertical, capitel e furos", "abrir", "lajes"),
         ("Armação de Punção", "Copiar e transportar pilar da planta", "abrir", "puncao"),
         ("Arredondar Valor Cota", "Padroniza cotas reais em múltiplos de 0.5", "cmd", "Arredondar Valor Cota"),
-        ("Montar Prancha", "Grade automática de pranchas (Editor de Plantas)", "cmd", "Montar Prancha"),
+        ("Montar Prancha", "Grade automática e conferência de tamanho na folha", "abrir", "pranchas"),
         ("Visualizar PDF", "Fixa um arquivo PDF na lateral do TQS", "abrir", "pdf"),
     ]
 
@@ -1401,6 +1402,175 @@ def executar_daemon(hwnd_inicial=0, modo_preview=False):
         views_simples[chave_v] = (titulo_v, vf)
 
     # ==========================================================================
+    # TELA 4B: MONTAR PRANCHA + VER TAMANHO NA FOLHA (INLINE NO PAINEL LATERAL)
+    # ==========================================================================
+    view_pranchas = tk.Frame(content_host, bg=C_WHITE, padx=14, pady=12)
+
+    tk.Label(
+        view_pranchas, text="LAYOUT DE PRANCHAS", bg=C_WHITE, fg=C_SUBTLE,
+        font=("Segoe UI", 8, "bold"), anchor="w"
+    ).pack(fill="x", pady=(0, 6))
+
+    _criar_card_nav(
+        view_pranchas,
+        "Montar Prancha",
+        "Grade automática de pranchas (Editor de Plantas)",
+        lambda: _disparar_item_menu("Montar Prancha", "Montar Prancha"),
+        seta="▸"
+    )
+
+    tk.Label(
+        view_pranchas, text="VER TAMANHO NO DESENHO ABERTO", bg=C_WHITE, fg=C_SUBTLE,
+        font=("Segoe UI", 8, "bold"), anchor="w"
+    ).pack(fill="x", pady=(10, 6))
+
+    guia_card = tk.Frame(
+        view_pranchas, bg=C_CARD, padx=12, pady=10,
+        highlightthickness=1, highlightbackground=C_BORDER
+    )
+    guia_card.pack(fill="x")
+
+    tk.Label(
+        guia_card, text="Formato de referência:", bg=C_CARD, fg=C_MUTED,
+        font=("Segoe UI", 8), anchor="w"
+    ).pack(fill="x", pady=(0, 5))
+
+    _PR_FMTS_DEF = {
+        "A0": (118.9, 84.1),
+        "A0L": (155.0, 84.1),
+        "A1": (84.1, 59.4),
+        "A1L": (118.9, 59.4),
+    }
+    pr_guia_st = {
+        "fmt": "A0",
+        "ultimo_ts": 0.0,
+        "poll_rest": 0,
+        "chips": {},
+    }
+    var_pr_larg = tk.StringVar(value="118.9")
+    var_pr_alt = tk.StringVar(value="84.1")
+    var_pr_folha = tk.BooleanVar(value=True)
+    var_pr_tab = tk.BooleanVar(value=False)
+
+    chips_pr_row = tk.Frame(guia_card, bg=C_CARD)
+    chips_pr_row.pack(fill="x", pady=(0, 8))
+
+    pr_cust_row = tk.Frame(
+        guia_card, bg="#eef6ff", padx=8, pady=6,
+        highlightthickness=1, highlightbackground="#bfdbfe"
+    )
+    tk.Label(pr_cust_row, text="Larg:", bg="#eef6ff", fg=C_MUTED, font=("Segoe UI", 8)).pack(side="left")
+    ent_pr_l = tk.Entry(
+        pr_cust_row, textvariable=var_pr_larg, width=6, bg=C_WHITE, fg=C_TEXT,
+        font=("Segoe UI", 8, "bold"), relief="flat",
+        highlightthickness=1, highlightbackground=C_BORDER_SEL, justify="center"
+    )
+    ent_pr_l.pack(side="left", padx=(3, 8), ipady=2)
+    tk.Label(pr_cust_row, text="Alt:", bg="#eef6ff", fg=C_MUTED, font=("Segoe UI", 8)).pack(side="left")
+    ent_pr_a = tk.Entry(
+        pr_cust_row, textvariable=var_pr_alt, width=6, bg=C_WHITE, fg=C_TEXT,
+        font=("Segoe UI", 8, "bold"), relief="flat",
+        highlightthickness=1, highlightbackground=C_BORDER_SEL, justify="center"
+    )
+    ent_pr_a.pack(side="left", padx=(3, 4), ipady=2)
+    tk.Label(pr_cust_row, text="cm", bg="#eef6ff", fg=C_SUBTLE, font=("Segoe UI", 8)).pack(side="left")
+
+    chk_pr_folha = tk.Checkbutton(
+        guia_card, text="Mostrar moldura da folha + carimbo",
+        variable=var_pr_folha, bg=C_CARD, fg=C_TEXT, activebackground=C_CARD,
+        selectcolor=C_WHITE, font=("Segoe UI", 8), cursor="hand2"
+    )
+    chk_pr_folha.pack(anchor="w", pady=(0, 2))
+
+    chk_pr_tab = tk.Checkbutton(
+        guia_card, text="Mostrar Tabela de Ferros ($TAB)",
+        variable=var_pr_tab, bg=C_CARD, fg=C_TEXT, activebackground=C_CARD,
+        selectcolor=C_WHITE, font=("Segoe UI", 8), cursor="hand2"
+    )
+    chk_pr_tab.pack(anchor="w", pady=(0, 8))
+
+    pr_btns_row = tk.Frame(guia_card, bg=C_CARD)
+    pr_btns_row.pack(fill="x")
+
+    btn_pr_desenhar = tk.Button(
+        pr_btns_row, text="Desenhar / Atualizar Guia",
+        bg=C_ACCENT, fg=C_WHITE, activebackground=C_ACCENT_DARK, activeforeground=C_WHITE,
+        relief="flat", bd=0, padx=10, pady=6, font=("Segoe UI", 8, "bold"),
+        cursor="hand2"
+    )
+    btn_pr_desenhar.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    btn_pr_remover = tk.Button(
+        pr_btns_row, text="Remover",
+        bg=C_WHITE, fg="#dc2626", activebackground="#fee2e2", activeforeground="#991b1b",
+        relief="flat", bd=0, padx=10, pady=6, font=("Segoe UI", 8, "bold"),
+        cursor="hand2", highlightthickness=1, highlightbackground="#fca5a5"
+    )
+    btn_pr_remover.pack(side="right")
+
+    def _atualizar_chips_pr():
+        ativo = pr_guia_st["fmt"]
+        for k_ch, btn_ch in pr_guia_st["chips"].items():
+            if k_ch == ativo:
+                btn_ch.configure(bg=C_ACCENT, fg=C_WHITE, highlightbackground=C_ACCENT)
+            else:
+                btn_ch.configure(bg=C_WHITE, fg=C_MUTED, highlightbackground=C_BORDER)
+        if ativo == "Personalizado":
+            if not pr_cust_row.winfo_ismapped():
+                pr_cust_row.pack(fill="x", pady=(0, 8), before=chk_pr_folha)
+        else:
+            if pr_cust_row.winfo_ismapped():
+                pr_cust_row.pack_forget()
+            if ativo in _PR_FMTS_DEF:
+                lw, lh = _PR_FMTS_DEF[ativo]
+                var_pr_larg.set("%.1f" % lw)
+                var_pr_alt.set("%.1f" % lh)
+
+    def _selecionar_fmt_pr(k_ch):
+        pr_guia_st["fmt"] = k_ch
+        _atualizar_chips_pr()
+
+    for k_ch, rot_ch in (("A0", "A0"), ("A0L", "A0L"), ("A1", "A1"), ("A1L", "A1L"), ("Personalizado", "Pers.")):
+        b_ch = tk.Button(
+            chips_pr_row, text=rot_ch,
+            command=lambda kk=k_ch: _selecionar_fmt_pr(kk),
+            bg=C_WHITE, fg=C_MUTED, activebackground=C_CARD_HOVER, activeforeground=C_ACCENT_DARK,
+            relief="flat", bd=0, padx=8, pady=3, font=("Segoe UI", 8, "bold"),
+            cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER
+        )
+        b_ch.pack(side="left", padx=(0, 4))
+        pr_guia_st["chips"][k_ch] = b_ch
+    _atualizar_chips_pr()
+
+    _PASTA_TMP_PR = os.environ.get("TEMP") or os.path.dirname(os.path.abspath(__file__))
+    _ARQ_PR_CFG = os.path.join(_PASTA_TMP_PR, "g3_moldura_cfg.json")
+
+    def _disparar_guia_pr(acao):
+        try:
+            lw = max(25.0, min(500.0, float(str(var_pr_larg.get()).replace(",", "."))))
+            lh = max(20.0, min(300.0, float(str(var_pr_alt.get()).replace(",", "."))))
+        except Exception:
+            lw, lh = 118.9, 84.1
+        payload = {
+            "acao": acao,
+            "formato": pr_guia_st["fmt"],
+            "largura": lw,
+            "altura": lh,
+            "incluir_folha": bool(var_pr_folha.get()),
+            "incluir_tabela": bool(var_pr_tab.get()),
+            "ts": time.time(),
+        }
+        try:
+            with open(_ARQ_PR_CFG, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+        except Exception:
+            pass
+        _disparar_item_menu("Ver Tamanho na Folha", "Ver Tamanho na Folha")
+
+    btn_pr_desenhar.configure(command=lambda: _disparar_guia_pr("desenhar"))
+    btn_pr_remover.configure(command=lambda: _disparar_guia_pr("remover"))
+
+    # ==========================================================================
     # TELA 5: VISUALIZAR PDF (FIXADO NA LATERAL DO TQS)
     # ==========================================================================
     view_pdf = tk.Frame(content_host, bg=C_WHITE, padx=10, pady=8)
@@ -1815,6 +1985,7 @@ def executar_daemon(hwnd_inicial=0, modo_preview=False):
     todas_views = {
         "home": ("G3 Plugins", view_home),
         "formas": ("Fôrmas", view_formas),
+        "pranchas": ("Montar Prancha", view_pranchas),
         "pdf": ("Visualizar PDF", view_pdf),
     }
     todas_views.update(views_simples)

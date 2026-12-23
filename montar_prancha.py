@@ -4085,6 +4085,383 @@ def meucmd(eag, tqsjan):
 
 
 # =============================================================================
+# 8B. Ver Tamanho na Folha (Guia de Limites + Moldura de Conferencia no DWG)
+# =============================================================================
+
+_NIVEL_GUIA_FOLHA = 224
+_ARQ_MOLDURA_CFG = os.path.join(os.environ.get("TEMP", _DIR_ATUAL), "g3_moldura_cfg.json")
+_ARQ_MOLDURA_STATUS = os.path.join(os.environ.get("TEMP", _DIR_ATUAL), "g3_moldura_status.json")
+
+
+def contar_entidades_guia(dwg) -> int:
+    """Conta quantas entidades auxiliares da guia G3 existem no Nivel 224."""
+    if TQSDwg is None or dwg is None:
+        return 0
+    cnt = 0
+    depth = 0
+    try:
+        dwg.iterator.Begin()
+        while True:
+            t = dwg.iterator.Next()
+            if t == TQSDwg.DWGTYPE_EOF:
+                break
+            if t == TQSDwg.DWGTYPE_BLOCK:
+                if depth == 0 and int(dwg.iterator.level) == _NIVEL_GUIA_FOLHA:
+                    cnt += 1
+                depth += 1
+            elif t == TQSDwg.DWGTYPE_BLOCKEND:
+                depth = max(0, depth - 1)
+            elif depth == 0 and int(dwg.iterator.level) == _NIVEL_GUIA_FOLHA:
+                cnt += 1
+    except Exception:
+        pass
+    return cnt
+
+
+def remover_moldura_conferencia(dwg) -> int:
+    """Apaga todas as entidades da guia G3 (Nivel 224) e recalcula DwgLimits()."""
+    if TQSDwg is None or dwg is None:
+        return 0
+    addrs = []
+    depth = 0
+    dwg.iterator.Begin()
+    while True:
+        t = dwg.iterator.Next()
+        if t == TQSDwg.DWGTYPE_EOF:
+            break
+        if t == TQSDwg.DWGTYPE_BLOCK:
+            if depth == 0 and int(dwg.iterator.level) == _NIVEL_GUIA_FOLHA:
+                addrs.append(dwg.iterator.GetElementReadPosition())
+            depth += 1
+        elif t == TQSDwg.DWGTYPE_BLOCKEND:
+            depth = max(0, depth - 1)
+        elif depth == 0 and int(dwg.iterator.level) == _NIVEL_GUIA_FOLHA:
+            addrs.append(dwg.iterator.GetElementReadPosition())
+
+    for a in addrs:
+        try:
+            dwg.edit.Erase(a)
+        except Exception:
+            pass
+    try:
+        dwg.limits.UpdateLimits()
+    except Exception:
+        pass
+    return len(addrs)
+
+
+def medir_limites_reais_dwg(dwg) -> Tuple[float, float, float, float, bool]:
+    """
+    Mede os limites reais (xmin, ymin, xmax, ymax) do desenho sem considerar
+    eventuais linhas de guia ja presentes no Nivel 224, sem alterar o DWG.
+    Retorna (xmin, ymin, xmax, ymax, ja_tem_guia).
+    """
+    tem_guia = contar_entidades_guia(dwg) > 0
+    if not tem_guia:
+        xmin, ymin, xmax, ymax = dwg.limits.DwgLimits()
+        return (float(xmin), float(ymin), float(xmax), float(ymax), False)
+
+    # Quando ja existe guia no nivel 224, percorre entidades reais (nivel != 224)
+    # para informar o tamanho real sem modificar o desenho antes da confirmacao.
+    xs: List[float] = []
+    ys: List[float] = []
+    try:
+        dwg.iterator.Begin()
+        while True:
+            t = dwg.iterator.Next()
+            if t == TQSDwg.DWGTYPE_EOF:
+                break
+            if int(dwg.iterator.level) == _NIVEL_GUIA_FOLHA:
+                continue
+            if t == TQSDwg.DWGTYPE_LINE:
+                xs.extend((float(dwg.iterator.x1), float(dwg.iterator.x2)))
+                ys.extend((float(dwg.iterator.y1), float(dwg.iterator.y2)))
+            elif t == TQSDwg.DWGTYPE_POLYLINE:
+                n_pts = int(getattr(dwg.iterator, "xySize", 0) or 0)
+                for k in range(n_pts):
+                    try:
+                        px, py = dwg.iterator.GetPolylinePt(k)
+                        xs.append(float(px))
+                        ys.append(float(py))
+                    except Exception:
+                        break
+            elif t in (TQSDwg.DWGTYPE_CIRCLE, TQSDwg.DWGTYPE_ARC):
+                xc, yc = float(dwg.iterator.xc), float(dwg.iterator.yc)
+                r = abs(float(dwg.iterator.radius or 0.0))
+                xs.extend((xc - r, xc + r))
+                ys.extend((yc - r, yc + r))
+            elif t == TQSDwg.DWGTYPE_TEXT:
+                tx, ty = float(dwg.iterator.x1), float(dwg.iterator.y1)
+                h_t = abs(float(dwg.iterator.textHeight or 0.0))
+                comp = max(h_t, len(str(dwg.iterator.text or "")) * h_t * 0.85)
+                ang = math.radians(float(dwg.iterator.textAngle or 0.0))
+                ca, sa = math.cos(ang), math.sin(ang)
+                xs.extend((tx, tx + comp * ca, tx - h_t * sa, tx + comp * ca - h_t * sa))
+                ys.extend((ty, ty + comp * sa, ty + h_t * ca, ty + comp * sa + h_t * ca))
+    except Exception:
+        pass
+
+    if xs and ys:
+        return (min(xs), min(ys), max(xs), max(ys), True)
+    xmin, ymin, xmax, ymax = dwg.limits.DwgLimits()
+    return (float(xmin), float(ymin), float(xmax), float(ymax), True)
+
+
+def desenhar_moldura_conferencia(
+    dwg,
+    fmt: FormatoPrancha,
+    cfg: ConfigPlantasDat,
+    incluir_folha: bool = True,
+    incluir_tabela: bool = False,
+) -> dict:
+    """
+    Desenha no DWG aberto (Nivel 224) o contorno real do desenho (DwgLimits) e,
+    opcionalmente, o retangulo da folha escolhida em escala (com margem, carimbo
+    e tabela), permitindo ao engenheiro visualizar imediatamente se o desenho cabe
+    ou qual elemento esta esticando a caixa.
+    """
+    if TQSDwg is None or dwg is None:
+        raise RuntimeError("DWG nao disponivel.")
+
+    # 1) Remove qualquer guia antiga e atualiza os limites reais do desenho
+    remover_moldura_conferencia(dwg)
+    xmin, ymin, xmax, ymax = dwg.limits.DwgLimits()
+    w_dwg = xmax - xmin
+    h_dwg = ymax - ymin
+    if w_dwg <= 1e-3 or h_dwg <= 1e-3:
+        raise ValueError("O desenho atual esta vazio ou sem limites validos.")
+
+    scale = float(dwg.settings.scale or 50.0)
+    if scale <= 0.0:
+        scale = 50.0
+
+    w_cm = w_dwg / scale
+    h_cm = h_dwg / scale
+
+    folga_ref = 2.0
+    util_w = max(1.0, fmt.largura - fmt.margem_esq - fmt.margem_dir - 2.0 * folga_ref)
+    util_h = max(1.0, fmt.altura - fmt.margem_sup - fmt.margem_inf - 2.0 * folga_ref)
+    exc_w = w_cm - util_w
+    exc_h = h_cm - util_h
+    cabe = (exc_w <= 0.05 and exc_h <= 0.05)
+
+    dwg.levelstable.TurnOn(_NIVEL_GUIA_FOLHA, 1)
+    dwg.levelstable.SetColor(_NIVEL_GUIA_FOLHA, 1 if not cabe else 3)
+
+    # 2) Retangulo exato do limite real (DwgLimits) que o TQS enxerga ao montar prancha
+    dwg.draw.level = _NIVEL_GUIA_FOLHA
+    dwg.draw.color = 3 if cabe else 1      # 3 = verde (cabe) | 1 = vermelho (excede)
+    dwg.draw.style = 2                     # tracejado para destacar da geometria
+    _desenhar_retangulo_poly(dwg, xmin, ymin, xmax, ymax)
+
+    # Texto informativo logo acima do limite real
+    h_txt = max(0.32 * scale, min(0.55 * scale, w_dwg * 0.018))
+    if cabe:
+        status_s = f"CABE EM {fmt.nome}"
+    else:
+        partes_exc = []
+        if exc_w > 0.05:
+            partes_exc.append(f"+{exc_w:.1f} cm larg.")
+        if exc_h > 0.05:
+            partes_exc.append(f"+{exc_h:.1f} cm alt.")
+        status_s = f"EXCEDE {fmt.nome} ({', '.join(partes_exc)})"
+    rot_lim = _safe_latin1(
+        f"LIMITE REAL DO DESENHO: {w_cm:.1f} x {h_cm:.1f} cm (1:{scale:g}) - {status_s}"
+    )
+    dwg.draw.style = 0
+    dwg.draw.Text(xmin, ymax + h_txt * 0.55, h_txt, 0.0, rot_lim)
+
+    # 3) Retangulo da folha em escala centralizado no desenho (comparacao direta!)
+    if incluir_folha:
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        fw = fmt.largura * scale
+        fh = fmt.altura * scale
+        fx0 = cx - 0.5 * fw
+        fy0 = cy - 0.5 * fh
+        fx1 = fx0 + fw
+        fy1 = fy0 + fh
+
+        dwg.draw.level = _NIVEL_GUIA_FOLHA
+        dwg.draw.color = 4                 # 4 = ciano (guia da folha)
+        dwg.draw.style = 0                 # borda externa continua
+        _desenhar_retangulo_poly(dwg, fx0, fy0, fx1, fy1)
+
+        # Margem interna
+        dwg.draw.style = 2
+        _desenhar_retangulo_poly(
+            dwg,
+            fx0 + fmt.margem_esq * scale,
+            fy0 + fmt.margem_inf * scale,
+            fx1 - fmt.margem_dir * scale,
+            fy1 - fmt.margem_sup * scale,
+        )
+
+        # Area do Carimbo (canto inferior direito)
+        cw_s = cfg.carimbo_w * scale
+        ch_s = cfg.carimbo_h * scale
+        dwg.draw.style = 0
+        _desenhar_retangulo_poly(dwg, fx1 - cw_s, fy0, fx1, fy0 + ch_s)
+        dwg.draw.Text(fx1 - cw_s + 1.5 * scale, fy0 + 2.0 * scale, max(0.30 * scale, h_txt * 0.85), 0.0, "CARIMBO")
+
+        # Area da Tabela de Ferros ($TAB) no canto superior direito (se solicitado)
+        if incluir_tabela:
+            tw_s = cfg.tabela_w * scale
+            th_s = cfg.tabela_h * scale
+            tx1 = fx1 - (fmt.margem_dir + 0.5) * scale
+            ty1 = fy1 - (fmt.margem_sup + 0.5) * scale
+            dwg.draw.color = 2             # amarelo para tabela
+            dwg.draw.style = 2
+            _desenhar_retangulo_poly(dwg, tx1 - tw_s, ty1 - th_s, tx1, ty1)
+            dwg.draw.style = 0
+            dwg.draw.Text(tx1 - tw_s + 1.0 * scale, ty1 - th_s + 1.2 * scale, max(0.28 * scale, h_txt * 0.8), 0.0, "TABELA")
+            dwg.draw.color = 4
+
+        rot_fol = _safe_latin1(
+            f"GUIA FOLHA {fmt.nome} ({fmt.largura:.1f} x {fmt.altura:.1f} cm | util {util_w:.1f} x {util_h:.1f} cm) - Nivel {_NIVEL_GUIA_FOLHA} (remover antes de plotar)"
+        )
+        dwg.draw.Text(fx0, fy1 + h_txt * 0.65, h_txt, 0.0, rot_fol)
+
+    return {
+        "w_cm": w_cm,
+        "h_cm": h_cm,
+        "util_w": util_w,
+        "util_h": util_h,
+        "exc_w": exc_w,
+        "exc_h": exc_h,
+        "cabe": cabe,
+        "scale": scale,
+        "formato": fmt.nome,
+    }
+
+
+def _gravar_status_moldura(payload: dict):
+    """Grava retorno leve em %TEMP% para o painel lateral atualizar o selo ao vivo."""
+    try:
+        import time
+        dados = dict(payload or {})
+        dados["ts"] = time.time()
+        with open(_ARQ_MOLDURA_STATUS, "w", encoding="utf-8") as f:
+            json.dump(dados, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _ler_cfg_moldura_painel() -> dict:
+    """Le configuracao gravada diretamente pelo painel lateral (sem abrir tela extra)."""
+    try:
+        if os.path.isfile(_ARQ_MOLDURA_CFG):
+            with open(_ARQ_MOLDURA_CFG, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"acao": "desenhar", "formato": "A0", "incluir_folha": True, "incluir_tabela": False}
+
+
+def cmd_moldura_conferencia(eag, tqsjan):
+    """
+    Comando direto 'Ver Tamanho na Folha' acionado pelo painel lateral (sem tela extra).
+    Le as opcoes do painel lateral (%TEMP%\\g3_moldura_cfg.json) e desenha/atualiza
+    ou remove a guia no Nivel 224 do desenho aberto no EAG.
+    """
+    try:
+        dwg = getattr(tqsjan, "dwg", None)
+        if dwg is None:
+            eag.msg.Print("G3 Ver Tamanho na Folha: nenhum desenho aberto no EAG.")
+            _gravar_status_moldura({"ok": False, "erro": "Nenhum desenho aberto no EAG."})
+            return
+
+        cfg_p = _ler_cfg_moldura_painel()
+        acao = str(cfg_p.get("acao") or "desenhar").strip().lower()
+
+        if acao == "remover":
+            n_rem = remover_moldura_conferencia(dwg)
+            try:
+                tqsjan.Regen()
+            except Exception:
+                pass
+            _gravar_status_moldura({"ok": True, "acao": "remover", "removidas": n_rem})
+            eag.msg.Print(_safe_latin1(
+                f"G3 Ver Tamanho na Folha: guia removida ({n_rem} entidade(s) do Nivel {_NIVEL_GUIA_FOLHA}) e limites recalculados."
+            ))
+            eag.msg.PrintStatus("Guia de tamanho removida.")
+            return
+
+        caminho_aberto = _obter_caminho_dwg_aberto(dwg, tqsjan=tqsjan)
+        raiz = _localizar_raiz_edificio(caminho_aberto)
+        nome_dwg = os.path.basename(caminho_aberto) if caminho_aberto else "Desenho atual"
+        if nome_dwg.lower().endswith(".dwg"):
+            nome_dwg = nome_dwg[:-4]
+
+        cfg = ler_plantas_dat(raiz)
+        nm_fmt = str(cfg_p.get("formato") or "A0").strip()
+        larg_c = cfg_p.get("largura")
+        alt_c = cfg_p.get("altura")
+        if nm_fmt == "Personalizado" and larg_c is not None and alt_c is not None:
+            fmt = resolver_formato_prancha(cfg, "Personalizado", float(larg_c), float(alt_c))
+        else:
+            # Prefere A0G3/A1G3 se o PLANTAS.DAT usar sufixo G3 e o formato curto nao existir
+            if nm_fmt in cfg.formatos:
+                fmt = cfg.formatos[nm_fmt]
+            elif (nm_fmt + "G3") in cfg.formatos:
+                fmt = cfg.formatos[nm_fmt + "G3"]
+            else:
+                fmt = resolver_formato_prancha(cfg, nm_fmt, larg_c, alt_c)
+
+        info = desenhar_moldura_conferencia(
+            dwg,
+            fmt,
+            cfg,
+            incluir_folha=bool(cfg_p.get("incluir_folha", True)),
+            incluir_tabela=bool(cfg_p.get("incluir_tabela", False)),
+        )
+        try:
+            tqsjan.Regen()
+        except Exception:
+            pass
+
+        _gravar_status_moldura({
+            "ok": True,
+            "acao": "desenhar",
+            "nome_dwg": nome_dwg,
+            "formato": info["formato"],
+            "scale": info["scale"],
+            "w_cm": round(info["w_cm"], 1),
+            "h_cm": round(info["h_cm"], 1),
+            "util_w": round(info["util_w"], 1),
+            "util_h": round(info["util_h"], 1),
+            "exc_w": round(info["exc_w"], 1),
+            "exc_h": round(info["exc_h"], 1),
+            "cabe": bool(info["cabe"]),
+        })
+
+        if info["cabe"]:
+            msg_st = f"CABE em {info['formato']} ({info['w_cm']:.1f} x {info['h_cm']:.1f} cm)"
+        else:
+            msg_st = f"EXCEDE {info['formato']} ({info['w_cm']:.1f} x {info['h_cm']:.1f} cm | util {info['util_w']:.1f} x {info['util_h']:.1f} cm)"
+        eag.msg.Print("=" * 68)
+        eag.msg.Print(_safe_latin1(f"G3 VER TAMANHO NA FOLHA: {msg_st}"))
+        eag.msg.Print(_safe_latin1(
+            f"Guia desenhada no Nivel {_NIVEL_GUIA_FOLHA} (clique em 'Remover Guia' no painel lateral antes de gerar pranchas)."
+        ))
+        eag.msg.Print("=" * 68)
+        eag.msg.PrintStatus(_safe_latin1(f"Ver Tamanho na Folha: {msg_st}"))
+
+    except Exception as e:
+        _gravar_status_moldura({"ok": False, "erro": str(e)})
+        try:
+            eag.msg.Print(_safe_latin1(f"G3 Ver Tamanho na Folha - Erro: {e}"))
+        except Exception:
+            pass
+        if TQSUtil is not None:
+            TQSUtil.ShowException(e)
+        else:
+            traceback.print_exc()
+
+
+# =============================================================================
 # 9. Execucao via Linha de Comando / Subprocesso de Dialogo
 # =============================================================================
 

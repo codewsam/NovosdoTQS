@@ -222,6 +222,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         "ferramenta_extra": None,
         "modo_ocultar": False,
         "modo_mover_texto": False,
+        "ferramenta_texto_cota": None,   # None | "mover" | "mover_um" | "empilhar"
         "achar_sobrep": False,
         "seq_area": 0,
         "seq_int": 0,
@@ -644,14 +645,34 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             font=("Segoe UI", 8, "bold"), cursor="hand2", highlightthickness=1
         )
 
+        extra_sep_txt = tk.Frame(extra_bar, bg=C_BORDER, width=1)
+        lbl_extra_txt = tk.Label(
+            extra_bar, text="Textos:", bg=C_WHITE, fg=C_SUBTLE,
+            font=("Segoe UI", 8, "bold")
+        )
+        btn_ext_mover_um = tk.Button(
+            extra_bar, text="☝ Mover 1 texto", relief="flat", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", highlightthickness=1
+        )
+        btn_ext_linhas = tk.Button(
+            extra_bar, text="▤ 1 / 2 linhas", relief="flat", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", highlightthickness=1
+        )
+
         # Faixa de suporte interativo do Inverter e Organizar V2
         org_bar = tk.Frame(col_prev, bg=C_WHITE)
 
         btn_org_mover = tk.Button(
-            org_bar, text="✋ Mover texto", relief="flat", bd=0, padx=8, pady=2,
+            org_bar, text="✋ Mover bloco", relief="flat", bd=0, padx=8, pady=2,
             font=("Segoe UI", 8, "bold"), cursor="hand2", highlightthickness=1
         )
         btn_org_mover.pack(side="left", padx=(0, 4))
+
+        btn_org_mover_um = tk.Button(
+            org_bar, text="☝ Mover 1 texto", relief="flat", bd=0, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", highlightthickness=1
+        )
+        btn_org_mover_um.pack(side="left", padx=(0, 4))
 
         btn_org_lado = tk.Button(
             org_bar, text="⇄ Trocar lado", relief="flat", bd=0, padx=8, pady=2,
@@ -855,6 +876,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 estado["ferramenta_extra"] = "linha_livre"
             estado["modo_ocultar"] = False
             estado["modo_mover_texto"] = False
+            estado["ferramenta_texto_cota"] = None
             preview_api["atualizar_toolbar"]()
             preview_api["redesenhar"]()
 
@@ -1014,7 +1036,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             "estado": "pronto" if org_itens else "erro",
             "ver_antes": False,
             "lado_a_lado": False,
-            "ferramenta": "mover",   # "mover" | "trocar_lado" | "empilhar" | "resetar"
+            "ferramenta": "mover",   # "mover" | "mover_um" | "trocar_lado" | "empilhar" | "resetar"
             "erro": "" if org_itens else "Sem dados de textos para organizar.",
             "hover_id": None,
             "hover_seta_id": None,
@@ -1770,6 +1792,12 @@ def _executar_dialogo_cotas_tk(preview_data=None):
 
         undo_stack = []
 
+        def _ferramenta_texto_ativa():
+            """Retorna ferramenta de edicao de texto ativa ('mover'|'mover_um'|'trocar_lado'|'empilhar'|'resetar') ou None."""
+            if estado["modo"] == "inverter_organizar":
+                return inv_org["ferramenta"]
+            return estado["ferramenta_texto_cota"]
+
         def _ferramenta_ativa():
             """Retorna ferramenta de criacao ativa ('caneta'|'retangulo'|'linha'|'linha_livre'|'laje') ou None."""
             if estado["modo_ocultar"] or estado["modo_mover_texto"]:
@@ -2223,6 +2251,11 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             btn_ext_circ.pack_forget()
             ext_livre_grp.pack_forget()
             btn_ext_laje.pack_forget()
+            lbl_extra_tit.pack_forget()
+            extra_sep_txt.pack_forget()
+            lbl_extra_txt.pack_forget()
+            btn_ext_mover_um.pack_forget()
+            btn_ext_linhas.pack_forget()
 
             oc = bool(estado["modo_ocultar"])
             f_at = _ferramenta_ativa()
@@ -2289,6 +2322,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                         org_bar.pack(fill="x", pady=(0, 6), before=prev_frame)
                         fo = inv_org["ferramenta"]
                         _estilizar_btn(btn_org_mover, fo == "mover")
+                        _estilizar_btn(btn_org_mover_um, fo == "mover_um")
                         _estilizar_btn(btn_org_lado, fo == "trocar_lado")
                         _estilizar_btn(btn_org_linhas, fo == "empilhar")
                         _estilizar_btn(btn_org_reset, fo == "resetar")
@@ -2297,6 +2331,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     lbl_hint.configure(text="Aviso: %s" % inv_org["erro"])
                 elif inv_org["ver_antes"]:
                     lbl_hint.configure(text="Visualizando ANTES (original)  •  Clique em '⇄ Ver Depois' ou '◫ Lado a lado'")
+                elif inv_org["ferramenta"] == "mover_um":
+                    lbl_hint.configure(text="Mover 1 texto: arraste apenas o texto clicado (ex.: só V901 ou só INVERTIDA) para aproximar e organizar  •  Ctrl+Z: desfazer")
                 elif inv_org["ferramenta"] == "trocar_lado":
                     lbl_hint.configure(text="Trocar lado: clique num texto de viga para espelhar para a face oposta  •  Ctrl+Z: desfazer")
                 elif inv_org["ferramenta"] == "empilhar":
@@ -2305,7 +2341,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     lbl_hint.configure(text="Resetar item: clique num texto para voltar à posição original do TQS  •  Ctrl+Z: desfazer")
                 else:
                     lbl_hint.configure(
-                        text="Arraste texto: move bloco (Shift = só 1 linha)  •  Botão direito: mover planta  •  Pilares travados ≤ 2 cm no auto"
+                        text="Mover bloco: arraste o bloco inteiro (use '☝ Mover 1 texto' ou Shift para mexer só 1)  •  Botão direito: mover planta"
                     )
                 canvas.configure(cursor="crosshair")
                 canvas_depois.configure(cursor="crosshair")
@@ -2324,16 +2360,22 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 sobrep_grp.pack(side="right", padx=(0, 5))
 
             mv_tx = bool(estado["modo_mover_texto"])
+            ft_c = estado["ferramenta_texto_cota"]
             btn_ocultar_mode.configure(
                 bg="#dc2626" if oc else C_WHITE,
                 fg=C_WHITE if oc else C_MUTED,
                 highlightbackground="#dc2626" if oc else C_BORDER,
             )
-            _estilizar_btn(btn_mover_txt_cota, mv_tx)
+            _estilizar_btn(btn_mover_txt_cota, ft_c == "mover")
 
             if m == "perimetro_auto":
                 btn_circular_auto.pack(side="right", padx=(0, 5))
                 _estilizar_btn(btn_circular_auto, f_at == "caneta")
+                if ft_c in ("mover", "mover_um") and bool(_lista_textos_interativos()):
+                    extra_bar.pack(fill="x", pady=(0, 6), before=prev_frame)
+                    lbl_extra_txt.pack(side="left", padx=(0, 6))
+                    btn_ext_mover_um.pack(side="left", padx=(0, 4))
+                    _estilizar_btn(btn_ext_mover_um, ft_c == "mover_um")
             elif m == "perimetro":
                 area_bar.pack(fill="x", pady=(0, 6), before=prev_frame)
                 _estilizar_btn(btn_tool_caneta, f_at == "caneta")
@@ -2348,8 +2390,12 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             elif m in ("interno", "completo"):
                 tem_ext_c = (m == "completo" and bool(var_comp_ext.get()))
                 tem_int_c = (m == "interno") or (m == "completo" and bool(var_comp_int.get()))
-                if tem_ext_c or tem_int_c:
+                tem_txt_comp = (m == "completo") and bool(_lista_textos_interativos())
+                tem_txt_int = (m == "interno") and (ft_c in ("mover", "mover_um")) and bool(_lista_textos_interativos())
+                if tem_ext_c or tem_int_c or tem_txt_comp or tem_txt_int:
                     extra_bar.pack(fill="x", pady=(0, 6), before=prev_frame)
+                    if tem_ext_c or tem_int_c:
+                        lbl_extra_tit.pack(side="left", padx=(0, 6))
                     if tem_ext_c:
                         btn_ext_circ.pack(side="left", padx=(0, 4))
                         _estilizar_btn(btn_ext_circ, f_at == "caneta")
@@ -2359,10 +2405,29 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                         btn_ext_laje.pack(side="left", padx=(0, 4))
                         _estilizar_split(ext_livre_grp, btn_ext_livre, ext_livre_sep, btn_ext_livre_drop, f_at == "linha_livre")
                         _estilizar_btn(btn_ext_laje, f_at == "laje")
+                    if tem_txt_comp or tem_txt_int:
+                        if tem_ext_c or tem_int_c:
+                            extra_sep_txt.pack(side="left", fill="y", padx=(6, 8), pady=2)
+                        lbl_extra_txt.pack(side="left", padx=(0, 6))
+                        btn_ext_mover_um.pack(side="left", padx=(0, 4))
+                        _estilizar_btn(btn_ext_mover_um, ft_c == "mover_um")
+                        if tem_txt_comp:
+                            btn_ext_linhas.pack(side="left", padx=(0, 4))
+                            _estilizar_btn(btn_ext_linhas, ft_c == "empilhar")
 
-            if mv_tx:
+            if ft_c == "mover_um":
                 lbl_hint.configure(
-                    text="Modo Mover texto ativo: arraste textos da fôrma (Shift = só 1 linha • longe = seta TQS)  •  Clique em '✋ Mover texto' para sair"
+                    text="Mover 1 texto ativo: arraste apenas o texto clicado (ex.: só V901 ou só INVERTIDA)  •  Clique em '☝ Mover 1 texto' para sair"
+                )
+                canvas.configure(cursor="crosshair")
+            elif ft_c == "empilhar":
+                lbl_hint.configure(
+                    text="1 / 2 linhas ativo: clique num bloco de viga para empilhar ou juntar em 1 linha  •  Ctrl+Z: desfazer  •  Clique em '▤ 1 / 2 linhas' para sair"
+                )
+                canvas.configure(cursor="hand2")
+            elif mv_tx:
+                lbl_hint.configure(
+                    text="Modo Mover texto ativo: arraste o bloco (use '☝ Mover 1 texto' ou Shift para só 1 • longe = seta TQS)  •  Clique em '✋ Mover texto' para sair"
                 )
                 canvas.configure(cursor="crosshair")
             elif oc:
@@ -2497,10 +2562,12 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 "O": "#facc15",
             }
             lista_tx_bg = _lista_textos_interativos(mostrar_sim=mostrar_sim_inv)
+            ferr_tx_hl = _ferramenta_texto_ativa()
             pode_destacar_tx = (estado["modo"] == "inverter_organizar" and mostrar_sim_inv) or bool(estado["modo_mover_texto"])
+            so_um_hl = (ferr_tx_hl == "mover_um")
             if lista_tx_bg:
                 grp_hov = None
-                if pode_destacar_tx:
+                if pode_destacar_tx and not so_um_hl:
                     if inv_org["drag_item"] is not None:
                         grp_hov = inv_org["drag_item"].get("grupo") or None
                     elif inv_org["hover_id"] is not None:
@@ -3127,8 +3194,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                     _redesenhar()
                 cv_alvo.configure(cursor="fleur" if estado["modo"] == "inverter_organizar" else "crosshair")
                 return
-            ferr = "mover" if estado["modo"] != "inverter_organizar" else inv_org["ferramenta"]
-            it_seta = _achar_ponta_seta_sob_mouse(ev.x, ev.y) if ferr == "mover" else None
+            ferr = _ferramenta_texto_ativa() or "mover"
+            it_seta = _achar_ponta_seta_sob_mouse(ev.x, ev.y) if ferr in ("mover", "mover_um") else None
             if it_seta is not None:
                 novo_sid = it_seta["id"]
                 novo_id = it_seta["id"]
@@ -3138,7 +3205,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 it = _achar_item_org_sob_mouse(ev.x, ev.y)
                 novo_id = it["id"] if it is not None else None
                 if it is not None:
-                    cv_alvo.configure(cursor="fleur" if ferr == "mover" else "hand2")
+                    cv_alvo.configure(cursor="fleur" if ferr in ("mover", "mover_um") else "hand2")
                 else:
                     cv_alvo.configure(cursor="crosshair")
             if novo_id != inv_org["hover_id"] or novo_sid != inv_org["hover_seta_id"]:
@@ -3152,8 +3219,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             if not _org_interativo_ativo(eh_canvas_dir):
                 _on_pan_down(ev)
                 return
-            ferr = "mover" if estado["modo"] != "inverter_organizar" else inv_org["ferramenta"]
-            if ferr == "mover":
+            ferr = _ferramenta_texto_ativa() or "mover"
+            if ferr in ("mover", "mover_um"):
                 it_seta = _achar_ponta_seta_sob_mouse(ev.x, ev.y)
                 if it_seta is not None:
                     inv_org["drag_seta_item"] = it_seta
@@ -3176,8 +3243,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             if ferr == "resetar":
                 _org_resetar_item(it)
                 return
-            # Ferramenta "mover": Shift arrasta apenas 1 linha; normal arrasta o bloco completo
-            apenas_um = bool(ev.state & 0x0001)
+            # Ferramenta "mover_um" ou Shift arrasta apenas 1 linha; "mover" arrasta o bloco completo
+            apenas_um = (ferr == "mover_um") or bool(ev.state & 0x0001)
             grp = _grupo_org_item(it, apenas_um=apenas_um)
             inv_org["drag_item"] = it
             inv_org["drag_grupo"] = grp
@@ -4058,6 +4125,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         def _set_ferr_area(f_nm):
             estado["modo_ocultar"] = False
             estado["modo_mover_texto"] = False
+            estado["ferramenta_texto_cota"] = None
             estado["ferramenta_area"] = f_nm
             _atualizar_toolbar_area()
             _redesenhar()
@@ -4066,6 +4134,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             _cancelar_ang2p_e_2c()
             estado["modo_ocultar"] = False
             estado["modo_mover_texto"] = False
+            estado["ferramenta_texto_cota"] = None
             estado["ferramenta_int"] = f_nm
             _atualizar_toolbar_area()
             _redesenhar()
@@ -4075,20 +4144,28 @@ def _executar_dialogo_cotas_tk(preview_data=None):
             estado["modo_ocultar"] = not estado["modo_ocultar"]
             if estado["modo_ocultar"]:
                 estado["modo_mover_texto"] = False
+                estado["ferramenta_texto_cota"] = None
+                estado["ferramenta_extra"] = None
+            _atualizar_toolbar_area()
+            _redesenhar()
+
+        def _toggle_ferr_texto_cota(f_txt):
+            _cancelar_ang2p_e_2c()
+            if estado["ferramenta_texto_cota"] == f_txt:
+                estado["ferramenta_texto_cota"] = None
+                estado["modo_mover_texto"] = False
+                inv_org["hover_id"] = None
+                inv_org["hover_seta_id"] = None
+            else:
+                estado["ferramenta_texto_cota"] = f_txt
+                estado["modo_mover_texto"] = True
+                estado["modo_ocultar"] = False
                 estado["ferramenta_extra"] = None
             _atualizar_toolbar_area()
             _redesenhar()
 
         def _toggle_modo_mover_texto():
-            _cancelar_ang2p_e_2c()
-            estado["modo_mover_texto"] = not estado["modo_mover_texto"]
-            if estado["modo_mover_texto"]:
-                estado["modo_ocultar"] = False
-                estado["ferramenta_extra"] = None
-            else:
-                inv_org["hover_id"] = None
-            _atualizar_toolbar_area()
-            _redesenhar()
+            _toggle_ferr_texto_cota("mover")
 
         def _toggle_extra(f_nm):
             _cancelar_ang2p_e_2c()
@@ -4098,6 +4175,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
                 estado["ferramenta_extra"] = f_nm
                 estado["modo_ocultar"] = False
                 estado["modo_mover_texto"] = False
+                estado["ferramenta_texto_cota"] = None
             _atualizar_toolbar_area()
             _redesenhar()
 
@@ -4762,12 +4840,15 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         btn_ext_livre.configure(command=lambda: _toggle_extra("linha_livre"))
         btn_ext_livre_drop.configure(command=lambda: _toggle_livre_drop(ext_livre_grp))
         btn_ext_laje.configure(command=lambda: _toggle_extra("laje"))
+        btn_ext_mover_um.configure(command=lambda: _toggle_ferr_texto_cota("mover_um"))
+        btn_ext_linhas.configure(command=lambda: _toggle_ferr_texto_cota("empilhar"))
         btn_achar_sobrep.configure(command=_toggle_achar_sobrep)
         btn_sobrep_drop.configure(command=_toggle_sobrep_drop)
         btn_resolver_sobrep.configure(command=_resolver_sobreposicoes)
         btn_ver_antes.configure(command=_toggle_ver_antes)
         btn_lado_a_lado.configure(command=_toggle_lado_a_lado)
         btn_org_mover.configure(command=lambda: _set_ferr_org("mover"))
+        btn_org_mover_um.configure(command=lambda: _set_ferr_org("mover_um"))
         btn_org_lado.configure(command=lambda: _set_ferr_org("trocar_lado"))
         btn_org_linhas.configure(command=lambda: _set_ferr_org("empilhar"))
         btn_org_reset.configure(command=lambda: _set_ferr_org("resetar"))
@@ -4790,6 +4871,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         _add_tooltip(btn_ext_livre, "Linha livre", "Clique 2 pontos ou arraste para cotar (Livre, Ortogonal 0°/90° ou Ângulo por 2 pontos na setinha).")
         _add_tooltip(btn_ext_livre_drop, "Opções da Linha livre", "Escolha espessuras, grudar em cota, direção Ortogonal (0°/90°) ou alinhar o ângulo por 2 pontos.")
         _add_tooltip(btn_ext_laje, "Clicar laje", "1 clique dentro de qualquer laje, vazio ou elevador para complementar o automático.")
+        _add_tooltip(btn_ext_mover_um, "Mover só 1 texto", "Arraste apenas a linha clicada (ex.: só V901 ou só INVERTIDA 77CM) sem puxar o resto do bloco.")
+        _add_tooltip(btn_ext_linhas, "1 / 2 linhas", "Clique num bloco de viga para alternar entre 1 linha e 2 linhas empilhadas (Ctrl+Z desfaz).")
         _add_tooltip(btn_circular_auto, "Circular área extra", "Contorne qualquer trecho extra à mão livre para adicionar cotas externas ali.")
         _add_tooltip(btn_achar_sobrep, "Achar sobreposição", "Circula em vermelho onde há conflitos usando a fonte real do TQS.")
         _add_tooltip(btn_sobrep_drop, "Filtros de sobreposição", "Escolha exatamente quais tipos de colisão deseja circular.")
@@ -4801,7 +4884,8 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         _add_tooltip(btn_zoom_reset, "Enquadrar", "Centraliza toda a planta na janela de visualização.")
         _add_tooltip(btn_ver_antes, "Ver Antes / Depois", "Alterna rapidamente entre o desenho original do TQS e a versão organizada.")
         _add_tooltip(btn_lado_a_lado, "Comparar lado a lado", "Divide a tela em ANTES (esquerda) e DEPOIS (direita) com zoom sincronizado.")
-        _add_tooltip(btn_org_mover, "Mover texto", "Arraste qualquer bloco de texto (Shift = só 1 linha; arrastar longe cria seta oficial do TQS).")
+        _add_tooltip(btn_org_mover, "Mover bloco", "Arraste o bloco inteiro junto (use '☝ Mover 1 texto' ou Shift para mexer só 1 linha; longe cria seta TQS).")
+        _add_tooltip(btn_org_mover_um, "Mover só 1 texto", "Arraste apenas o texto clicado (ex.: só V901 ou só INVERTIDA) para aproximar e organizar sem puxar o resto.")
         _add_tooltip(btn_org_lado, "Trocar lado", "Clique num texto de viga para jogar o bloco para a face oposta em 1 clique.")
         _add_tooltip(btn_org_linhas, "1 / 2 linhas", "Clique num bloco de viga para alternar entre 1 linha e 2 linhas empilhadas.")
         _add_tooltip(btn_org_reset, "Resetar item", "Clique num texto para voltar exatamente à posição original do TQS.")
@@ -4981,6 +5065,7 @@ def _executar_dialogo_cotas_tk(preview_data=None):
         estado["modo"] = modo
         estado["ferramenta_extra"] = None
         estado["modo_mover_texto"] = False
+        estado["ferramenta_texto_cota"] = None
         if modo == "inverter_organizar":
             preview_api["garantir_inv_org"]()
         _atualizar_estilos()
